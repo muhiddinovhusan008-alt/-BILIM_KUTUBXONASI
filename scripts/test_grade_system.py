@@ -31,6 +31,7 @@ from database import (
     add_question,
     bulk_import_questions,
     get_questions_filtered,
+    get_grade_subject_matrix_report,
     save_detailed_test_result,
     get_user_stats_summary,
     get_user_weak_topics,
@@ -39,6 +40,7 @@ from database import (
 from utils.importers import (
     generate_csv_template_bytes,
     generate_xlsx_template_bytes,
+    generate_gap_report_csv_bytes,
     parse_csv_questions,
     parse_xlsx_questions,
     parse_bulk_text_questions,
@@ -209,6 +211,23 @@ async def run_grade_system_tests():
         assert r_q.status == 200
         assert len((await r_q.json())["questions"]) == 0
     print("[OK] 8. WebApp API sinf filtrlari muvaffaqiyatli tasdiqlandi.")
+
+    # 9. 8 ta test tasnifi va Admin yetishmovchilik hisoboti (CSV eksport)
+    for cat_code in ["mavzulashtirilgan", "boblar", "oson", "o'rta", "murakkab", "aralash", "nazorat", "imtihon"]:
+        res_cat = await get_questions_filtered(subject_id=1, grade="5-sinf", category=cat_code, limit=10)
+        assert isinstance(res_cat, list), f"{cat_code} filtr xatosi!"
+    easy_5 = await get_questions_filtered(subject_id=1, grade="5-sinf", category="oson", limit=10)
+    assert len(easy_5) >= 1 and all(q.get("difficulty") == "oson" for q in easy_5)
+    exam_qs = await get_questions_filtered(subject_id=1, grade="9-sinf", category="imtihon", limit=10)
+    assert len(exam_qs) >= 1
+
+    rep = await get_grade_subject_matrix_report(target_per_cell=500)
+    assert rep["overall_target"] == 24500
+    assert rep["grade_questions_total"] >= 158
+    assert rep["missing_total"] == rep["overall_target"] - rep["grade_questions_total"]
+    gap_csv = generate_gap_report_csv_bytes(rep).decode("utf-8-sig")
+    assert "Yetishmayotgan savollar" in gap_csv and "5-sinf" in gap_csv and "11-sinf" in gap_csv
+    print(f"[OK] 9. 8 ta test tasnifi va yetishmovchilik hisoboti (5-11-sinf: {rep['grade_questions_total']}/{rep['overall_target']}) tasdiqlandi.")
 
     print("=" * 60)
     print("BARCHA SINF TEST TIZIMI SINOVLARI 100% O'TDI!")

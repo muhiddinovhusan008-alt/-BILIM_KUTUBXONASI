@@ -307,3 +307,31 @@ def _normalize_dict_rows(
             "explanation": r.get("explanation") or r.get("izoh") or "",
         })
     return normalized
+
+
+def generate_gap_report_csv_bytes(report: Dict[str, Any]) -> bytes:
+    """Har bir sinf va fan bo'yicha yetishmovchilik hisobotini CSV formatida tayyorlaydi."""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "Sinf",
+        "Fan",
+        "Jami savollar",
+        "Tekshirilgan savollar",
+        "Yangi savollar",
+        "Takrorlangan savollar",
+        "Maqsad",
+        "Yetishmayotgan savollar",
+    ])
+    for row in report.get("matrix", []):
+        writer.writerow([
+            row["grade"],
+            row["subject_name"],
+            row["total"],
+            row["verified"],
+            row["new_count"],
+            row["duplicates"],
+            report.get("target_per_cell", 500),
+            row["missing"],
+        ])
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")

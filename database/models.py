@@ -576,16 +576,31 @@ async def add_question(
         return cursor.lastrowid
 
 
-async def bulk_import_questions(rows_list: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _normalize_difficulty(diff: str) -> str:
+    d = (diff or "o'rta").strip().lower().replace("’", "'").replace("‘", "'")
+    if d in ("oson", "easy"):
+        return "oson"
+    if d in ("qiyin", "hard", "murakkab"):
+        return "qiyin"
+    return "o'rta"
+
+
+async def bulk_import_questions(
+    rows_list: List[Dict[str, Any]],
+    filename: str = "",
+    source_type: str = "import",
+    batch_tag: str = "import"
+) -> Dict[str, Any]:
     """
     Ommaviy savol import qilish (CSV/Excel/Matn).
-    Har bir dict: {subject_id, grade, category, chapter, topic, question_text,
-                   option_a, option_b, option_c, option_d, correct_option, difficulty, source, explanation}
+    Qat'iy sifat tekshiruvi va dublikatsiz saqlash + import jurnaliga yozish.
     """
     added = 0
     duplicates = 0
     errors = 0
     error_details: List[str] = []
+    affected_grades = set()
+    affected_subs = set()
 
     async with get_db() as db:
         for idx, item in enumerate(rows_list, start=1):
@@ -595,8 +610,8 @@ async def bulk_import_questions(rows_list: List[Dict[str, Any]]) -> Dict[str, An
                 category = str(item.get("category") or "namunaviy").strip().lower()
                 chapter = str(item.get("chapter") or "Umumiy bob").strip()
                 topic = str(item.get("topic") or "Umumiy").strip()
-                diff = str(item.get("difficulty") or "o'rta").strip().lower()
-                source = str(item.get("source") or "Ommaviy import").strip()
+                diff = _normalize_difficulty(str(item.get("difficulty") or "o'rta"))
+                source = str(item.get("source") or "").strip()
                 q_text = str(item.get("question_text") or "").strip()
                 op_a = str(item.get("option_a") or "").strip()
                 op_b = str(item.get("option_b") or "").strip()
@@ -604,18 +619,36 @@ async def bulk_import_questions(rows_list: List[Dict[str, Any]]) -> Dict[str, An
                 op_d = str(item.get("option_d") or "").strip()
                 corr = str(item.get("correct_option") or "").strip().upper()
                 expl = str(item.get("explanation") or "").strip()
-                pts = int(item.get("points") or (3 if diff in ("qiyin", "hard") else 2))
+                is_verified = int(item.get("is_verified", 1))
+                pts = int(item.get("points") or (3 if diff == "qiyin" else 2))
 
-                if not q_text or not op_a or not op_b or not op_c or not op_d or corr not in ("A", "B", "C", "D"):
+                if len(q_text) < 4 or not op_a or not op_b or not op_c or not op_d or corr not in ("A", "B", "C", "D"):
                     errors += 1
                     if len(error_details) < 5:
-                        error_details.append(f"{idx}-qator: majburiy maydonlar to'liq emas yoki javob A/B/C/D emas")
+                        error_details.append(f"{idx}-qator: savol/variantlar bo'sh yoki to'g'ri javob A/B/C/D emas")
                     continue
+
+                if len({op_a, op_b, op_c, op_d}) < 4:
+                    errors += 1
+                    if len(error_details) < 5:
+                        error_details.append(f"{idx}-qator: A, B, C, D variantlar orasida bir xil javob bor")
+                    continue
+
+                if not expl:
+                    errors += 1
+                    if len(error_details) < 5:
+                        error_details.append(f"{idx}-qator: batafsil yechim/izoh (explanation) bo'sh")
+                    continue
+
+                if not source:
+                    source = "Admin import"
 
                 q_hash = compute_question_hash(sub_id, grade, q_text)
                 chk = await db.execute("SELECT id FROM questions WHERE question_hash = ?", (q_hash,))
                 if await chk.fetchone():
                     duplicates += 1
+                    affected_grades.add(grade)
+                    affected_subs.add(sub_id)
                     continue
 
                 await db.execute(
@@ -626,17 +659,28 @@ async def bulk_import_questions(rows_list: List[Dict[str, Any]]) -> Dict[str, An
                 await db.execute(
                     """INSERT INTO questions
                        (subject_id, grade, category, chapter, topic, difficulty, source, points,
-                        question_text, option_a, option_b, option_c, option_d, correct_option, explanation, question_hash)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        question_text, option_a, option_b, option_c, option_d, correct_option,
+                        explanation, question_hash, is_verified, batch_tag)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (sub_id, grade, category, chapter, topic, diff, source, pts,
-                     q_text, op_a, op_b, op_c, op_d, corr, expl, q_hash)
+                     q_text, op_a, op_b, op_c, op_d, corr, expl, q_hash, is_verified, batch_tag)
                 )
                 added += 1
+                affected_grades.add(grade)
+                affected_subs.add(sub_id)
             except Exception as exc:
                 errors += 1
                 if len(error_details) < 5:
                     error_details.append(f"{idx}-qator: {exc}")
 
+        log_grade = next(iter(affected_grades)) if len(affected_grades) == 1 else "Ko'p sinfli"
+        log_sub = next(iter(affected_subs)) if len(affected_subs) == 1 else None
+        await db.execute(
+            """INSERT INTO question_import_logs
+               (filename, source_type, grade, subject_id, total_rows, added_count, duplicate_count, error_count)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (filename, source_type, log_grade, log_sub, len(rows_list), added, duplicates, errors)
+        )
         await db.commit()
 
     return {
@@ -769,10 +813,18 @@ async def get_questions_filtered(
             params.append(grade)
 
         if category and category != "aralash":
-            if category == "murakkab":
+            cat_norm = category.strip().lower().replace("’", "'").replace("‘", "'")
+            if cat_norm == "oson":
+                query += " AND LOWER(difficulty) IN ('oson', 'easy')"
+            elif cat_norm in ("o'rta", "orta"):
+                query += " AND LOWER(REPLACE(REPLACE(difficulty, '’', ''''), '‘', '''')) IN ('o''rta', 'medium')"
+            elif cat_norm == "murakkab":
                 query += " AND (category = 'murakkab' OR LOWER(difficulty) IN ('qiyin', 'hard'))"
-            elif category in ("boblar", "mavzulashtirilgan"):
-                # Agar bob/mavzu aniq tanlanmagan bo'lsa, shu sinf-fan ichidagi barchasidan oladi
+            elif cat_norm == "nazorat":
+                query += " AND category IN ('nazorat', 'namunaviy', 'takrorlash')"
+            elif cat_norm in ("imtihon", "yakuniy_imtihon"):
+                query += " AND category IN ('imtihon', 'yakuniy_imtihon', 'milliy_sertifikat', 'repetitsion')"
+            elif cat_norm in ("boblar", "mavzulashtirilgan"):
                 if not chapter and not topic:
                     query += " AND category = ?"
                     params.append(category)
@@ -831,17 +883,41 @@ async def get_question_count_by_category(subject_id: int, grade: Optional[str] =
         )
         counts = {row["category"]: row["cnt"] for row in await cursor.fetchall()}
 
-        # Sinf kesimidagi qo'shimcha agregatsiyalar (Aralash, Boblar, Mavzular, Murakkab)
+        # Sinf kesimidagi qo'shimcha agregatsiyalar (8 ta tasnif bo'yicha)
         tot_cur = await db.execute(f"SELECT COUNT(*) as cnt FROM questions {base_cond}", tuple(params))
         total_cnt = (await tot_cur.fetchone())["cnt"]
         counts["__total__"] = total_cnt
         counts["aralash"] = total_cnt
         if grade:
+            easy_cur = await db.execute(
+                f"SELECT COUNT(*) as cnt FROM questions {base_cond} AND LOWER(difficulty) IN ('oson', 'easy')",
+                tuple(params)
+            )
+            counts["oson"] = (await easy_cur.fetchone())["cnt"]
+
+            med_cur = await db.execute(
+                f"SELECT COUNT(*) as cnt FROM questions {base_cond} AND LOWER(REPLACE(REPLACE(difficulty, '’', ''''), '‘', '''')) IN ('o''rta', 'medium')",
+                tuple(params)
+            )
+            counts["o'rta"] = (await med_cur.fetchone())["cnt"]
+
             hard_cur = await db.execute(
                 f"SELECT COUNT(*) as cnt FROM questions {base_cond} AND (category = 'murakkab' OR LOWER(difficulty) IN ('qiyin', 'hard'))",
                 tuple(params)
             )
             counts["murakkab"] = (await hard_cur.fetchone())["cnt"]
+
+            naz_cur = await db.execute(
+                f"SELECT COUNT(*) as cnt FROM questions {base_cond} AND category IN ('nazorat', 'namunaviy', 'takrorlash')",
+                tuple(params)
+            )
+            counts["nazorat"] = (await naz_cur.fetchone())["cnt"]
+
+            imt_cur = await db.execute(
+                f"SELECT COUNT(*) as cnt FROM questions {base_cond} AND category IN ('imtihon', 'yakuniy_imtihon', 'milliy_sertifikat', 'repetitsion')",
+                tuple(params)
+            )
+            counts["imtihon"] = (await imt_cur.fetchone())["cnt"]
 
             chap_cur = await db.execute(
                 f"SELECT COUNT(*) as cnt FROM questions {base_cond} AND chapter IS NOT NULL AND chapter != ''",
@@ -855,6 +931,118 @@ async def get_question_count_by_category(subject_id: int, grade: Optional[str] =
             )
             counts["mavzulashtirilgan"] = max(counts.get("mavzulashtirilgan", 0), (await top_cur.fetchone())["cnt"])
         return counts
+
+
+async def get_grade_subject_matrix_report(target_per_cell: int = 500) -> Dict[str, Any]:
+    """
+    Har bir sinf (5-11) va 7 ta fan bo'yicha to'liq hisobot:
+    - Jami savollar soni
+    - Tekshirilgan savollar
+    - Yangi savollar (oxirgi qo'shilgan/import qilingan)
+    - Takrorlangan savollar (importlarda aniqlangan dublikatlar)
+    - Yetishmayotgan savollar
+    """
+    grades = [f"{i}-sinf" for i in range(5, 12)]
+    async with get_db() as db:
+        sub_rows = await (await db.execute(
+            "SELECT id, name, icon FROM subjects WHERE id IN (1,2,3,4,5,6,8) ORDER BY id ASC"
+        )).fetchall()
+        subjects = [dict(r) for r in sub_rows]
+
+        q_rows = await (await db.execute(
+            """SELECT grade, subject_id,
+                      COUNT(*) as total,
+                      SUM(CASE WHEN COALESCE(is_verified, 1) = 1 THEN 1 ELSE 0 END) as verified,
+                      SUM(CASE WHEN batch_tag != 'initial' AND created_at >= datetime('now', '-1 day') THEN 1 ELSE 0 END) as new_count
+               FROM questions
+               WHERE grade IN ('5-sinf','6-sinf','7-sinf','8-sinf','9-sinf','10-sinf','11-sinf')
+               GROUP BY grade, subject_id"""
+        )).fetchall()
+        cell_map = {(r["grade"], r["subject_id"]): dict(r) for r in q_rows}
+
+        log_agg = await (await db.execute(
+            """SELECT COALESCE(SUM(added_count), 0) as total_imported,
+                      COALESCE(SUM(duplicate_count), 0) as total_duplicates,
+                      COALESCE(SUM(error_count), 0) as total_errors
+               FROM question_import_logs"""
+        )).fetchone()
+
+        sub_dup_rows = await (await db.execute(
+            """SELECT grade, subject_id, COALESCE(SUM(duplicate_count), 0) as dups
+               FROM question_import_logs
+               GROUP BY grade, subject_id"""
+        )).fetchall()
+        dup_map = {(r["grade"], r["subject_id"]): r["dups"] for r in sub_dup_rows}
+
+        all_total = (await (await db.execute("SELECT COUNT(*) FROM questions")).fetchone())[0]
+        all_verified = (await (await db.execute("SELECT COUNT(*) FROM questions WHERE COALESCE(is_verified, 1) = 1")).fetchone())[0]
+        all_new = (await (await db.execute("SELECT COUNT(*) FROM questions WHERE batch_tag != 'initial' AND created_at >= datetime('now', '-1 day')")).fetchone())[0]
+
+        grade_summaries = []
+        matrix = []
+        total_grade_questions = 0
+        total_grade_verified = 0
+
+        for g in grades:
+            g_total = 0
+            g_verified = 0
+            g_new = 0
+            g_dups = 0
+            cells = []
+            for s in subjects:
+                info = cell_map.get((g, s["id"]), {})
+                cnt = info.get("total", 0) or 0
+                ver = info.get("verified", 0) or 0
+                new_c = info.get("new_count", 0) or 0
+                dups = dup_map.get((g, s["id"]), 0) or 0
+                missing = max(0, target_per_cell - cnt)
+                g_total += cnt
+                g_verified += ver
+                g_new += new_c
+                g_dups += dups
+                cells.append({
+                    "grade": g,
+                    "subject_id": s["id"],
+                    "subject_name": s["name"],
+                    "subject_icon": s["icon"],
+                    "total": cnt,
+                    "verified": ver,
+                    "new_count": new_c,
+                    "duplicates": dups,
+                    "missing": missing,
+                })
+            total_grade_questions += g_total
+            total_grade_verified += g_verified
+            g_target = target_per_cell * len(subjects)
+            grade_summaries.append({
+                "grade": g,
+                "total": g_total,
+                "verified": g_verified,
+                "new_count": g_new,
+                "duplicates": g_dups,
+                "target": g_target,
+                "missing": max(0, g_target - g_total),
+                "cells": cells,
+            })
+            matrix.extend(cells)
+
+        overall_target = target_per_cell * len(grades) * len(subjects)
+        return {
+            "target_per_cell": target_per_cell,
+            "overall_target": overall_target,
+            "all_questions_total": all_total,
+            "all_verified": all_verified,
+            "all_new": all_new,
+            "grade_questions_total": total_grade_questions,
+            "grade_verified_total": total_grade_verified,
+            "missing_total": max(0, overall_target - total_grade_questions),
+            "import_duplicates_total": log_agg["total_duplicates"] if log_agg else 0,
+            "import_added_total": log_agg["total_imported"] if log_agg else 0,
+            "import_errors_total": log_agg["total_errors"] if log_agg else 0,
+            "subjects": subjects,
+            "grades": grade_summaries,
+            "matrix": matrix,
+        }
 
 
 async def delete_question(question_id: int) -> bool:

@@ -31,22 +31,28 @@ DEFAULT_CLASSES = [
     ("11-sinf", 11),
 ]
 
-# Har bir sinf va fan ichidagi test turlari
+# Har bir sinf va fan ichidagi 8 ta test tasnifi
 GRADE_TEST_TYPES = [
     {"key": "mavzulashtirilgan", "title": "Mavzulashtirilgan testlar", "icon": "📚", "desc": "Aniq mavzular bo'yicha saralangan testlar"},
     {"key": "boblar", "title": "Boblar bo‘yicha testlar", "icon": "🗂", "desc": "Darslik boblari kesimidagi testlar"},
+    {"key": "oson", "title": "Oson testlar", "icon": "🟢", "desc": "Boshlang'ich bilimni tekshiruvchi oson savollar"},
+    {"key": "o'rta", "title": "O‘rta testlar", "icon": "🟡", "desc": "Asosiy dastur darajasidagi o'rta qiyinlikdagi savollar"},
+    {"key": "murakkab", "title": "Murakkab testlar", "icon": "🔴", "desc": "Chuqurlashtirilgan va olimpiada darajasidagi savollar"},
     {"key": "aralash", "title": "Aralash testlar", "icon": "🎲", "desc": "Tanlangan sinf va fandan aralash savollar"},
-    {"key": "murakkab", "title": "Murakkab testlar", "icon": "🔥", "desc": "Yuqori ball va olimpiada darajasidagi savollar"},
-    {"key": "namunaviy", "title": "Namunaviy testlar", "icon": "📝", "desc": "Asosiy bilimni mustahkamlovchi namunaviy testlar"},
-    {"key": "takrorlash", "title": "Takrorlash testlari", "icon": "🔁", "desc": "O'tilgan mavzularni mustahkamlash va takrorlash"},
-    {"key": "imtihon", "title": "Imtihon shaklidagi testlar", "icon": "🎓", "desc": "Milliy sertifikat va nazorat imtihoni formati"},
+    {"key": "nazorat", "title": "Nazorat testlari", "icon": "📝", "desc": "Choraklik va joriy nazorat ishlari formati"},
+    {"key": "imtihon", "title": "Yakuniy imtihonlar", "icon": "🎓", "desc": "Yakuniy imtihon va Milliy sertifikat formati"},
 ]
 
 # Eski kod bilan to'liq moslik uchun TEST_CATEGORIES + barcha kalitlar xaritasi
 TEST_CATEGORIES = GRADE_TEST_TYPES + [
+    {"key": "namunaviy", "title": "Namunaviy testlar", "icon": "📝", "desc": "Asosiy bilimni mustahkamlovchi namunaviy testlar"},
+    {"key": "takrorlash", "title": "Takrorlash testlari", "icon": "🔁", "desc": "O'tilgan mavzularni mustahkamlash va takrorlash"},
     {"key": "milliy_sertifikat", "title": "Milliy sertifikat testlari", "icon": "🏅", "desc": "Rasmiy Milliy sertifikat imtihon standartidagi testlar"},
     {"key": "repetitsion", "title": "Repetitsion testlar", "icon": "⏱", "desc": "Real imtihon muhitidagi repetitsion sinovlar"},
 ]
+
+TARGET_QUESTIONS_PER_CELL = 500
+TARGET_TOTAL_QUESTIONS = 7 * 7 * TARGET_QUESTIONS_PER_CELL  # 24,500
 
 TEST_CATEGORY_MAP = {c["key"]: c for c in TEST_CATEGORIES}
 

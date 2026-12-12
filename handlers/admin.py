@@ -39,6 +39,7 @@ from database import (
     toggle_school_class_active,
     get_question_counts_by_grade,
     get_grade_subject_breakdown,
+    get_grade_subject_matrix_report,
     get_chapters_by_grade_subject,
     get_topics_by_grade_subject,
     add_curriculum_unit,
@@ -79,6 +80,7 @@ from utils import is_admin, escape_html, TEST_CATEGORY_MAP
 from utils.importers import (
     generate_csv_template_bytes,
     generate_xlsx_template_bytes,
+    generate_gap_report_csv_bytes,
     parse_csv_questions,
     parse_xlsx_questions,
     parse_bulk_text_questions,
@@ -1858,7 +1860,12 @@ async def process_import_document(message: Message, state: FSMContext, bot: Bot)
         await message.answer("⚠️ Faylda mos savollar topilmadi. Namuna shablon ustunlarini tekshiring.")
         return
 
-    report = await bulk_import_questions(rows)
+    report = await bulk_import_questions(
+        rows,
+        filename=doc.file_name or "import",
+        source_type="xlsx" if fname.endswith(".xlsx") else "csv",
+        batch_tag="file_import"
+    )
     await state.clear()
 
     err_txt = ""
@@ -1929,7 +1936,12 @@ async def process_bulk_text_lines(message: Message, state: FSMContext):
     if not rows:
         await message.answer("⚠️ Formatga mos qator topilmadi. Qaytadan yuboring:")
         return
-    report = await bulk_import_questions(rows)
+    report = await bulk_import_questions(
+        rows,
+        filename="chat_bulk_text",
+        source_type="text",
+        batch_tag="text_import"
+    )
     await state.clear()
     await message.answer(
         f"✅ Qo‘shildi: <b>{report['added']} ta</b> | ♻️ Dublikat: <b>{report['duplicates']} ta</b> | ⚠️ Xato: <b>{report['errors']} ta</b>",
@@ -1938,40 +1950,87 @@ async def process_bulk_text_lines(message: Message, state: FSMContext):
     )
 
 
-# ==================== SINFLAR BO'YICHA TESTLAR SONI ====================
+# ==================== SINFLAR BO'YICHA TESTLAR SONI VA YETISHMOVCHILIK HISOBOTI ====================
 
 @router.callback_query(F.data == "admin:grade_stats")
 async def admin_grade_question_stats(call: CallbackQuery):
-    """Har bir sinf bo'yicha test savollari sonini ko'rish."""
+    """Har bir sinf va fan bo'yicha savollar soni, tekshirilgan, yangi, takrorlangan va yetishmayotgan hisobot."""
     if not is_admin(call.from_user.id):
         return
-    rows = await get_question_counts_by_grade()
-    lines = ["<b>📋 HAR BIR SINF BO‘YICHA TESTLAR SONI</b>", "━━━━━━━━━━━━━━━━━━━━"]
-    total = 0
+    rep = await get_grade_subject_matrix_report(target_per_cell=500)
+
+    lines = [
+        "<b>📋 TESTLAR BAZASI VA YETISHMOVCHILIK HISOBOTI</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"📚 <b>Jami savollar (barcha):</b> <b>{rep['all_questions_total']}</b> ta",
+        f"🎓 <b>5–11-sinflar jami:</b> <b>{rep['grade_questions_total']}</b> / {rep['overall_target']} ta",
+        f"✅ <b>Tekshirilgan savollar:</b> <b>{rep['all_verified']}</b> ta",
+        f"🆕 <b>Yangi savollar:</b> <b>{rep['all_new']}</b> ta",
+        f"♻️ <b>Takrorlangan (bloklangan):</b> <b>{rep['import_duplicates_total']}</b> ta",
+        f"⚠️ <b>Yetishmayotgan savollar:</b> <b>{rep['missing_total']}</b> ta\n",
+        "<b>Sinflar kesimida (maqsad: 3 500 ta / sinf):</b>"
+    ]
+
     builder = InlineKeyboardBuilder()
-    for r in rows:
-        cnt = r["questions_count"]
-        total += cnt
-        lines.append(f"🎓 <b>{escape_html(r['grade'])}:</b> <b>{cnt}</b> ta savol")
-        if r["id"] > 0:
-            builder.button(text=f"📊 {r['grade']} ({cnt})", callback_data=f"adm_gstat:{r['id']}")
-    lines.append(f"\n📚 <b>Jami bazada:</b> <b>{total}</b> ta savol")
+    for g in rep["grades"]:
+        lines.append(
+            f"🎓 <b>{escape_html(g['grade'])}:</b> Jami <b>{g['total']}</b> | "
+            f"Teksh. <b>{g['verified']}</b> | Yangi <b>{g['new_count']}</b> | "
+            f"Yetishmaydi: <b>{g['missing']}</b>"
+        )
+        builder.button(text=f"📊 {g['grade']} ({g['total']}/3500)", callback_data=f"adm_gstat_name:{g['grade']}")
 
     builder.adjust(2)
+    builder.row(InlineKeyboardButton(text="📥 Yetishmovchilik hisoboti (.csv)", callback_data="adm_export_gap"))
     builder.row(InlineKeyboardButton(text="🔙 Admin panelga", callback_data="admin:menu"))
     await call.message.edit_text("\n".join(lines), reply_markup=builder.as_markup(), parse_mode="HTML")
     await call.answer()
 
 
-@router.callback_query(F.data.startswith("adm_gstat:"))
+@router.callback_query(F.data == "adm_export_gap")
+async def admin_export_gap_csv(call: CallbackQuery):
+    """Sinf x Fan yetishmovchilik hisobotini CSV fayl ko'rinishida yuborish."""
+    if not is_admin(call.from_user.id):
+        return
+    rep = await get_grade_subject_matrix_report(target_per_cell=500)
+    raw = generate_gap_report_csv_bytes(rep)
+    doc = BufferedInputFile(raw, filename="yetishmovchilik_hisoboti.csv")
+    await call.message.answer_document(
+        document=doc,
+        caption=(
+            f"📊 <b>5–11-sinflar x 7 fan hisoboti</b>\n"
+            f"Jami (5–11): {rep['grade_questions_total']} / {rep['overall_target']}\n"
+            f"Yetishmayapti: {rep['missing_total']} ta"
+        ),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm_gstat_name:") | F.data.startswith("adm_gstat:"))
 async def admin_single_grade_breakdown(call: CallbackQuery):
-    cls_id = int(call.data.split(":")[1])
-    cls = await get_school_class_by_id(cls_id)
-    grade = cls["name"] if cls else "5-sinf"
-    subs = await get_grade_subject_breakdown(grade)
-    lines = [f"<b>📊 {escape_html(grade).upper()} — FANLAR KESIMIDA</b>", "━━━━━━━━━━━━━━━━━━━━"]
-    for s in subs:
-        lines.append(f"{s['icon']} <b>{escape_html(s['name'])}:</b> {s['questions_count']} ta savol")
+    if call.data.startswith("adm_gstat_name:"):
+        grade = call.data.split(":", 1)[1]
+    else:
+        cls_id = int(call.data.split(":")[1])
+        cls = await get_school_class_by_id(cls_id)
+        grade = cls["name"] if cls else "5-sinf"
+
+    rep = await get_grade_subject_matrix_report(target_per_cell=500)
+    g_obj = next((g for g in rep["grades"] if g["grade"] == grade), None)
+    lines = [f"<b>📊 {escape_html(grade).upper()} — FANLAR KESIMIDA (Maqsad: 500 ta/fan)</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    if g_obj:
+        for c in g_obj["cells"]:
+            lines.append(
+                f"{c['subject_icon']} <b>{escape_html(c['subject_name'])}:</b> "
+                f"Jami <b>{c['total']}</b> | Teksh. <b>{c['verified']}</b> | "
+                f"Yangi <b>{c['new_count']}</b> | Takr. <b>{c['duplicates']}</b> | "
+                f"Yetishmaydi: <b>{c['missing']}</b>"
+            )
+    else:
+        subs = await get_grade_subject_breakdown(grade)
+        for s in subs:
+            lines.append(f"{s['icon']} <b>{escape_html(s['name'])}:</b> {s['questions_count']} ta savol")
 
     builder = InlineKeyboardBuilder()
     builder.button(text="⬅️ Sinflar statistikasi", callback_data="admin:grade_stats")

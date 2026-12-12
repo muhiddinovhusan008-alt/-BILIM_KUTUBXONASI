@@ -128,14 +128,12 @@ async def _show_subject_sections(target, subject_id: int, grade: str, is_edit: b
         f"{sub_icon} <b>{escape_html(sub_name).upper()}</b>  |  🎓 <b>{escape_html(grade)}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"📊 <b>{escape_html(grade)}</b> uchun mavjud savollar: <b>{total_q} ta</b>\n\n"
-        f"Kerakli test turini tanlang:\n"
+        f"Kerakli test tasnifini tanlang:\n"
         f"• 📚 <b>Mavzulashtirilgan testlar</b>\n"
         f"• 🗂 <b>Boblar bo‘yicha testlar</b>\n"
+        f"• 🟢 <b>Oson</b> | 🟡 <b>O‘rta</b> | 🔴 <b>Murakkab</b>\n"
         f"• 🎲 <b>Aralash testlar</b>\n"
-        f"• 🔥 <b>Murakkab testlar</b>\n"
-        f"• 📝 <b>Namunaviy testlar</b>\n"
-        f"• 🔁 <b>Takrorlash testlari</b>\n"
-        f"• 🎓 <b>Imtihon shaklidagi testlar</b>\n"
+        f"• 📝 <b>Nazorat testlari</b> | 🎓 <b>Yakuniy imtihonlar</b>\n"
         f"• ✅ <b>Ishlangan testlar</b>"
     )
     markup = get_subject_sections_keyboard(subject_id, counts=counts, grade=grade)

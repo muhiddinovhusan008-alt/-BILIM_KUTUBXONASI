@@ -11,6 +11,7 @@ from config import DB_PATH
 from utils.constants import DEFAULT_CLASSES, compute_question_hash
 from .seed_questions import seed_milliy_sertifikat_questions
 from .seed_grade_questions import seed_grade_curriculum_questions
+from .seed_grade_expansion_1 import seed_grade_expansion_stage_1
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,8 @@ async def init_db():
                 correct_option TEXT NOT NULL, -- 'A', 'B', 'C', 'D'
                 explanation TEXT DEFAULT '',
                 question_hash TEXT,
+                is_verified INTEGER DEFAULT 1,
+                batch_tag TEXT DEFAULT 'initial',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (subject_id) REFERENCES subjects (id) ON DELETE CASCADE
             )
@@ -146,11 +149,29 @@ async def init_db():
             "ALTER TABLE questions ADD COLUMN source TEXT DEFAULT 'Milliy sertifikat bazasi'",
             "ALTER TABLE questions ADD COLUMN points INTEGER DEFAULT 2",
             "ALTER TABLE questions ADD COLUMN question_hash TEXT",
+            "ALTER TABLE questions ADD COLUMN is_verified INTEGER DEFAULT 1",
+            "ALTER TABLE questions ADD COLUMN batch_tag TEXT DEFAULT 'initial'",
         ]:
             try:
                 await db.execute(alter_sql)
             except Exception:
                 pass
+
+        # 4c. Import va kengaytirish jurnali (Yangi / Takrorlangan savollar hisoboti)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS question_import_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filename TEXT DEFAULT '',
+                source_type TEXT DEFAULT 'manual',
+                grade TEXT DEFAULT '',
+                subject_id INTEGER,
+                total_rows INTEGER DEFAULT 0,
+                added_count INTEGER DEFAULT 0,
+                duplicate_count INTEGER DEFAULT 0,
+                error_count INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
         # Mavjud savollarga question_hash to'ldirish va dublikatlarsiz indeks yaratish
         missing_hash_cur = await db.execute(
@@ -332,6 +353,8 @@ async def init_db():
         await seed_milliy_sertifikat_questions(db)
         # 5-11-sinflar uchun dastur savollarini yuklash
         await seed_grade_curriculum_questions(db)
+        # 5-11-sinflar kengaytirilgan test bazasi (1-bosqich)
+        await seed_grade_expansion_stage_1(db)
 
 
 async def seed_initial_data(db: aiosqlite.Connection):
