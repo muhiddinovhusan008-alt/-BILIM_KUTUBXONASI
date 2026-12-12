@@ -48,15 +48,16 @@ async def run_all_tests():
     await init_db()
     print("[OK] 1. Ma'lumotlar bazasi migratsiyasi va seed muvaffaqiyatli.")
 
-    # 2. 7 ta fan va 5 ta kategoriya savollari borligini tekshirish
+    # 2. 7 ta fan va 5 ta Milliy sertifikat kategoriyasi savollari borligini tekshirish
+    ms_categories = ["milliy_sertifikat", "namunaviy", "murakkab", "repetitsion", "mavzulashtirilgan"]
     for s in CERT_SUBJECTS:
         counts = await get_question_count_by_category(s["id"])
-        for cat in TEST_CATEGORIES:
-            cnt = counts.get(cat["key"], 0)
-            assert cnt >= 5, f"Fan {s['name']} / {cat['key']} savollari yetarli emas: {cnt}"
+        for cat_key in ms_categories:
+            cnt = counts.get(cat_key, 0)
+            assert cnt >= 5, f"Fan {s['name']} / {cat_key} savollari yetarli emas: {cnt}"
         topics = await get_topics_by_subject_and_category(s["id"], "mavzulashtirilgan")
         assert len(topics) >= 1, f"Fan {s['name']} uchun mavzular topilmadi"
-    print(f"[OK] 2. Barcha {len(CERT_SUBJECTS)} ta fan x {len(TEST_CATEGORIES)} ta kategoriya to'liq savollar bilan ta'minlangan.")
+    print(f"[OK] 2. Barcha {len(CERT_SUBJECTS)} ta fan x {len(ms_categories)} ta kategoriya to'liq savollar bilan ta'minlangan.")
 
     # 3. Asosiy menyu tugmalari tekshiruvi
     kb_user = get_main_keyboard(is_admin=False)

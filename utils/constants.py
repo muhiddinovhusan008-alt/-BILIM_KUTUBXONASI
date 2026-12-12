@@ -3,30 +3,66 @@ Milliy Sertifikat AI platformasi uchun asosiy konstantalar:
 fanlar, test bo'limlari, viloyatlar va baholash darajalari.
 """
 
+import hashlib
+import re
+
 # 7 ta asosiy Milliy sertifikat fani (DB dagi subject_id lar bilan mos)
 CERT_SUBJECTS = [
     {"id": 1, "code": "math", "name": "Matematika", "icon": "📐", "btn_text": "📐 Matematika"},
     {"id": 2, "code": "physics", "name": "Fizika", "icon": "⚛️", "btn_text": "⚛️ Fizika"},
-    {"id": 5, "code": "history", "name": "Tarix", "icon": "📜", "btn_text": "📜 Tarix"},
     {"id": 3, "code": "chemistry", "name": "Kimyo", "icon": "🧪", "btn_text": "🧪 Kimyo"},
-    {"id": 6, "code": "uzbek_lang", "name": "Ona tili", "icon": "📚", "btn_text": "📚 Ona tili"},
     {"id": 4, "code": "biology", "name": "Biologiya", "icon": "🧬", "btn_text": "🧬 Biologiya"},
+    {"id": 6, "code": "uzbek_lang", "name": "Ona tili", "icon": "📚", "btn_text": "📚 Ona tili"},
+    {"id": 5, "code": "history", "name": "Tarix", "icon": "📜", "btn_text": "📜 Tarix"},
     {"id": 8, "code": "english", "name": "Ingliz tili", "icon": "🇬🇧", "btn_text": "🇬🇧 Ingliz tili"},
 ]
 
 CERT_SUBJECT_BY_BTN = {s["btn_text"]: s for s in CERT_SUBJECTS}
 CERT_SUBJECT_BY_ID = {s["id"]: s for s in CERT_SUBJECTS}
 
-# Har bir fan ichidagi 6 ta bo'lim
-TEST_CATEGORIES = [
-    {"key": "milliy_sertifikat", "title": "Milliy sertifikat testlari", "icon": "🎓", "desc": "Rasmiy Milliy sertifikat imtihon standartidagi testlar"},
-    {"key": "namunaviy", "title": "Namunaviy testlar", "icon": "📝", "desc": "Boshlang'ich va o'rta darajadagi namunaviy mashqlar"},
-    {"key": "murakkab", "title": "Murakkab testlar", "icon": "🔥", "desc": "Yuqori ball (A / A+) uchun chuqurlashtirilgan testlar"},
+# Standart maktab sinflari
+DEFAULT_CLASSES = [
+    ("5-sinf", 5),
+    ("6-sinf", 6),
+    ("7-sinf", 7),
+    ("8-sinf", 8),
+    ("9-sinf", 9),
+    ("10-sinf", 10),
+    ("11-sinf", 11),
+]
+
+# Har bir sinf va fan ichidagi test turlari
+GRADE_TEST_TYPES = [
+    {"key": "mavzulashtirilgan", "title": "Mavzulashtirilgan testlar", "icon": "📚", "desc": "Aniq mavzular bo'yicha saralangan testlar"},
+    {"key": "boblar", "title": "Boblar bo‘yicha testlar", "icon": "🗂", "desc": "Darslik boblari kesimidagi testlar"},
+    {"key": "aralash", "title": "Aralash testlar", "icon": "🎲", "desc": "Tanlangan sinf va fandan aralash savollar"},
+    {"key": "murakkab", "title": "Murakkab testlar", "icon": "🔥", "desc": "Yuqori ball va olimpiada darajasidagi savollar"},
+    {"key": "namunaviy", "title": "Namunaviy testlar", "icon": "📝", "desc": "Asosiy bilimni mustahkamlovchi namunaviy testlar"},
+    {"key": "takrorlash", "title": "Takrorlash testlari", "icon": "🔁", "desc": "O'tilgan mavzularni mustahkamlash va takrorlash"},
+    {"key": "imtihon", "title": "Imtihon shaklidagi testlar", "icon": "🎓", "desc": "Milliy sertifikat va nazorat imtihoni formati"},
+]
+
+# Eski kod bilan to'liq moslik uchun TEST_CATEGORIES + barcha kalitlar xaritasi
+TEST_CATEGORIES = GRADE_TEST_TYPES + [
+    {"key": "milliy_sertifikat", "title": "Milliy sertifikat testlari", "icon": "🏅", "desc": "Rasmiy Milliy sertifikat imtihon standartidagi testlar"},
     {"key": "repetitsion", "title": "Repetitsion testlar", "icon": "⏱", "desc": "Real imtihon muhitidagi repetitsion sinovlar"},
-    {"key": "mavzulashtirilgan", "title": "Mavzulashtirilgan testlar", "icon": "📚", "desc": "Aniq mavzular bo'yicha saralangan test to'plamlari"},
 ]
 
 TEST_CATEGORY_MAP = {c["key"]: c for c in TEST_CATEGORIES}
+
+DIFFICULTY_LEVELS = [
+    {"key": "oson", "title": "Oson", "icon": "🟢"},
+    {"key": "o'rta", "title": "O'rta", "icon": "🟡"},
+    {"key": "qiyin", "title": "Qiyin", "icon": "🔴"},
+]
+
+
+def compute_question_hash(subject_id: int, grade: str, question_text: str) -> str:
+    """Bir xil savollar bazaga takroran tushmasligi uchun normallashtirilgan SHA-256 xesh."""
+    norm_grade = (grade or "Umumiy").strip().lower()
+    norm_text = re.sub(r"\s+", " ", (question_text or "").strip().lower())
+    raw = f"{subject_id}|{norm_grade}|{norm_text}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 # O'zbekiston Respublikasining 14 ta hududi
 UZBEKISTAN_REGIONS = [

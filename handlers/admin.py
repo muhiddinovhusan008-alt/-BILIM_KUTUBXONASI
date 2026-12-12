@@ -5,8 +5,9 @@ kunlik fakt/savol qo'shish, bot statistikasi va xabar yuborish (broadcast).
 """
 
 import asyncio
+import io
 from aiogram import Router, F, Bot
-from aiogram.types import Message, CallbackQuery
+from aiogram.types import Message, CallbackQuery, BufferedInputFile
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -20,6 +21,7 @@ from database import (
     get_all_books,
     get_book_by_id,
     add_question,
+    bulk_import_questions,
     get_questions_by_subject,
     get_question_by_id,
     update_question,
@@ -29,6 +31,18 @@ from database import (
     add_daily_question,
     get_subjects,
     get_subject_by_id,
+    add_subject,
+    get_school_classes,
+    get_school_class_by_id,
+    add_school_class,
+    rename_school_class,
+    toggle_school_class_active,
+    get_question_counts_by_grade,
+    get_grade_subject_breakdown,
+    get_chapters_by_grade_subject,
+    get_topics_by_grade_subject,
+    add_curriculum_unit,
+    rename_curriculum_unit,
     get_all_user_ids
 )
 from keyboards import (
@@ -38,8 +52,10 @@ from keyboards import (
     get_admin_edit_fields_keyboard,
     get_admin_confirm_delete_keyboard,
     get_admin_question_categories_keyboard,
+    get_admin_difficulty_keyboard,
     get_admin_questions_list_keyboard,
     get_admin_edit_question_fields_keyboard,
+    get_test_classes_keyboard,
     get_subjects_keyboard,
     get_cert_subjects_keyboard,
     get_grades_keyboard,
@@ -51,11 +67,22 @@ from states import (
     AdminDeleteBookStates,
     AdminAddQuestionStates,
     AdminEditQuestionStates,
+    AdminManageClassStates,
+    AdminAddSubjectStates,
+    AdminManageUnitStates,
+    AdminBulkImportStates,
     AdminAddFactStates,
     AdminAddDailyQuestionStates,
     AdminBroadcastStates
 )
 from utils import is_admin, escape_html, TEST_CATEGORY_MAP
+from utils.importers import (
+    generate_csv_template_bytes,
+    generate_xlsx_template_bytes,
+    parse_csv_questions,
+    parse_xlsx_questions,
+    parse_bulk_text_questions,
+)
 
 router = Router()
 
@@ -635,17 +662,50 @@ async def process_new_book_file(message: Message, state: FSMContext):
 
 # ==================== TEST SAVOLLARI QO'SHISH ====================
 
+async def _dynamic_subjects_keyboard(action_prefix: str) -> InlineKeyboardBuilder:
+    subs = await get_subjects(only_active=True)
+    builder = InlineKeyboardBuilder()
+    for s in subs:
+        builder.button(text=f"{s.get('icon', '📘')} {s['name']}", callback_data=f"{action_prefix}:{s['id']}")
+    builder.adjust(2)
+    builder.row(InlineKeyboardButton(text="❌ Bekor qilish", callback_data="admin:cancel"))
+    return builder.as_markup()
+
+
 @router.callback_query(F.data == "admin:add_question")
 async def start_add_question(call: CallbackQuery, state: FSMContext):
-    """Test savoli qo'shish: fanni tanlash."""
+    """Test savoli qo'shish: avval sinfni tanlash."""
     if not is_admin(call.from_user.id):
         return
 
+    classes = await get_school_classes(only_active=True)
+    await state.set_state(AdminAddQuestionStates.waiting_for_grade)
+    await call.message.edit_text(
+        "<b>📝 YANGI TEST SAVOLI QO'SHISH (1/13)</b>\n\n"
+        "Savol qaysi <b>sinfga</b> tegishli ekanligini tanlang:",
+        reply_markup=get_test_classes_keyboard(classes, action_prefix="adm_q_grade", include_general=True),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(AdminAddQuestionStates.waiting_for_grade, F.data.startswith("adm_q_grade:"))
+async def process_question_grade(call: CallbackQuery, state: FSMContext):
+    """Sinf tanlandi, fan so'raladi."""
+    cls_id = int(call.data.split(":")[1])
+    if cls_id == 0:
+        grade_name = "Umumiy"
+    else:
+        cls = await get_school_class_by_id(cls_id)
+        grade_name = cls["name"] if cls else "Umumiy"
+
+    await state.update_data(grade=grade_name)
     await state.set_state(AdminAddQuestionStates.waiting_for_subject)
     await call.message.edit_text(
-        "<b>📝 YANGI TEST SAVOLI QO'SHISH (1/9)</b>\n\n"
-        "Savol qaysi fanga tegishli ekanligini tanlang:",
-        reply_markup=get_subjects_keyboard(action_prefix="adm_q_sub"),
+        f"<b>📝 YANGI TEST SAVOLI QO'SHISH (2/13)</b>\n"
+        f"🎓 Sinf: <b>{escape_html(grade_name)}</b>\n\n"
+        "Savol qaysi <b>fanga</b> tegishli ekanligini tanlang:",
+        reply_markup=await _dynamic_subjects_keyboard("adm_q_sub"),
         parse_mode="HTML"
     )
     await call.answer()
@@ -659,8 +719,8 @@ async def process_question_subject(call: CallbackQuery, state: FSMContext):
     await state.set_state(AdminAddQuestionStates.waiting_for_category)
 
     await call.message.edit_text(
-        "<b>📝 YANGI TEST SAVOLI QO'SHISH (2/9)</b>\n\n"
-        "Savol qaysi <b>bo'limga</b> tegishli ekanligini tanlang:",
+        "<b>📝 YANGI TEST SAVOLI QO'SHISH (3/13)</b>\n\n"
+        "Savol qaysi <b>bo'limga (test turiga)</b> tegishli ekanligini tanlang:",
         reply_markup=get_admin_question_categories_keyboard(action_prefix="adm_q_cat"),
         parse_mode="HTML"
     )
@@ -669,31 +729,81 @@ async def process_question_subject(call: CallbackQuery, state: FSMContext):
 
 @router.callback_query(AdminAddQuestionStates.waiting_for_category, F.data.startswith("adm_q_cat:"))
 async def process_question_category(call: CallbackQuery, state: FSMContext):
-    """Kategoriya tanlandi, mavzu so'raladi."""
+    """Kategoriya tanlandi, bob so'raladi."""
     cat_key = call.data.split(":")[1]
     await state.update_data(category=cat_key)
-    await state.set_state(AdminAddQuestionStates.waiting_for_topic)
+    await state.set_state(AdminAddQuestionStates.waiting_for_chapter)
 
     await call.message.edit_text(
-        "<b>📝 YANGI TEST SAVOLI QO'SHISH (3/9)</b>\n\n"
-        "Savol <b>mavzusini</b> kiriting (masalan: <i>Trigonometriya</i> yoki <i>Umumiy</i> uchun '.' yuboring):",
+        "<b>📝 YANGI TEST SAVOLI QO'SHISH (4/13)</b>\n\n"
+        "Savol <b>bobini</b> kiriting (masalan: <i>1-bob. Natural sonlar</i> yoki 'Umumiy bob' uchun '.' yuboring):",
         reply_markup=get_admin_cancel_keyboard(),
         parse_mode="HTML"
     )
     await call.answer()
 
 
+@router.message(AdminAddQuestionStates.waiting_for_chapter)
+async def process_question_chapter(message: Message, state: FSMContext):
+    """Bob kiritildi, mavzu so'raladi."""
+    chap = message.text.strip()
+    if chap == ".":
+        chap = "Umumiy bob"
+    await state.update_data(chapter=chap)
+    await state.set_state(AdminAddQuestionStates.waiting_for_topic)
+
+    await message.answer(
+        "<b>📝 YANGI TEST SAVOLI QO'SHISH (5/13)</b>\n\n"
+        "Savol <b>mavzusini</b> kiriting (masalan: <i>Trigonometriya</i> yoki 'Umumiy' uchun '.' yuboring):",
+        reply_markup=get_admin_cancel_keyboard(),
+        parse_mode="HTML"
+    )
+
+
 @router.message(AdminAddQuestionStates.waiting_for_topic)
 async def process_question_topic(message: Message, state: FSMContext):
-    """Mavzu kiritildi, savol matni so'raladi."""
+    """Mavzu kiritildi, qiyinlik darajasi so'raladi."""
     topic = message.text.strip()
     if topic == ".":
         topic = "Umumiy"
     await state.update_data(topic=topic)
+    await state.set_state(AdminAddQuestionStates.waiting_for_difficulty)
+
+    await message.answer(
+        "<b>📝 YANGI TEST SAVOLI QO'SHISH (6/13)</b>\n\n"
+        "Savol <b>qiyinlik darajasini</b> tanlang:",
+        reply_markup=get_admin_difficulty_keyboard(action_prefix="adm_q_diff"),
+        parse_mode="HTML"
+    )
+
+
+@router.callback_query(AdminAddQuestionStates.waiting_for_difficulty, F.data.startswith("adm_q_diff:"))
+async def process_question_difficulty(call: CallbackQuery, state: FSMContext):
+    """Qiyinlik tanlandi, manba so'raladi."""
+    diff = call.data.split(":")[1]
+    await state.update_data(difficulty=diff)
+    await state.set_state(AdminAddQuestionStates.waiting_for_source)
+
+    await call.message.edit_text(
+        "<b>📝 YANGI TEST SAVOLI QO'SHISH (7/13)</b>\n\n"
+        "Savol <b>manbasini</b> kiriting (masalan: <i>8-sinf Algebra darsligi</i> yoki standart uchun '.' yuboring):",
+        reply_markup=get_admin_cancel_keyboard(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminAddQuestionStates.waiting_for_source)
+async def process_question_source(message: Message, state: FSMContext):
+    """Manba kiritildi, savol matni so'raladi."""
+    src = message.text.strip()
+    if src == ".":
+        src = "Milliy sertifikat bazasi"
+    await state.update_data(source=src)
     await state.set_state(AdminAddQuestionStates.waiting_for_question_text)
 
     await message.answer(
-        "<b>📝 YANGI TEST SAVOLI QO'SHISH (4/9)</b>\n\n"
+        "<b>📝 YANGI TEST SAVOLI QO'SHISH (8/13)</b>\n\n"
         "<b>Savol matnini</b> kiriting:",
         reply_markup=get_admin_cancel_keyboard(),
         parse_mode="HTML"
@@ -758,7 +868,7 @@ async def process_correct_option(call: CallbackQuery, state: FSMContext):
 
     await call.message.edit_text(
         f"To'g'ri javob: <b>{correct_opt}</b>.\n\n"
-        "Endi savol uchun <b>tushuntirish / yechim izohini</b> kiriting (yoki '.' deb yuboring):",
+        "Endi savol uchun <b>batafsil izoh / yechimni</b> kiriting (yoki '.' deb yuboring):",
         reply_markup=get_admin_cancel_keyboard(),
         parse_mode="HTML"
     )
@@ -767,17 +877,21 @@ async def process_correct_option(call: CallbackQuery, state: FSMContext):
 
 @router.message(AdminAddQuestionStates.waiting_for_explanation)
 async def process_q_explanation(message: Message, state: FSMContext):
-    """Savol to'liq saqlanadi."""
+    """Savol to'liq saqlanadi (dublikatsiz)."""
     expl = message.text.strip()
     if expl == ".":
         expl = ""
 
     data = await state.get_data()
     category = data.get("category", "namunaviy")
+    grade = data.get("grade", "Umumiy")
+    chapter = data.get("chapter", "Umumiy bob")
     topic = data.get("topic", "Umumiy")
-    points = 3 if category in ("milliy_sertifikat", "repetitsion") else (4 if category == "murakkab" else 2)
+    difficulty = data.get("difficulty", "o'rta")
+    source = data.get("source", "Milliy sertifikat bazasi")
+    points = 3 if difficulty in ("qiyin", "hard") or category in ("milliy_sertifikat", "imtihon", "murakkab") else 2
 
-    await add_question(
+    new_id = await add_question(
         subject_id=data["subject_id"],
         question_text=data["question_text"],
         option_a=data["option_a"],
@@ -788,15 +902,29 @@ async def process_q_explanation(message: Message, state: FSMContext):
         explanation=expl,
         category=category,
         topic=topic,
+        difficulty=difficulty,
         points=points,
+        grade=grade,
+        chapter=chapter,
+        source=source,
     )
 
-    cat_title = TEST_CATEGORY_MAP.get(category, {}).get("title", category)
     await state.clear()
+    if new_id == 0:
+        await message.answer(
+            "⚠️ <b>Bu savol ushbu sinf va fanda allaqachon mavjud (dublikat o'tkazib yuborildi)!</b>",
+            reply_markup=get_admin_main_keyboard(),
+            parse_mode="HTML"
+        )
+        return
+
+    cat_title = TEST_CATEGORY_MAP.get(category, {}).get("title", category)
     await message.answer(
         "✅ <b>Yangi test savoli muvaffaqiyatli saqlandi!</b>\n\n"
+        f"🎓 <b>Sinf:</b> {escape_html(grade)}\n"
         f"📂 <b>Bo'lim:</b> {escape_html(cat_title)}\n"
-        f"📌 <b>Mavzu:</b> {escape_html(topic)}\n"
+        f"🗂 <b>Bob:</b> {escape_html(chapter)} | 📌 <b>Mavzu:</b> {escape_html(topic)}\n"
+        f"⚡ <b>Qiyinlik:</b> {escape_html(difficulty)} | 📖 <b>Manba:</b> {escape_html(source)}\n"
         f"❓ <b>Savol:</b> {escape_html(data['question_text'])}\n"
         f"🎯 <b>To'g'ri javob:</b> {data['correct_option']}",
         reply_markup=get_admin_main_keyboard(),
@@ -813,7 +941,7 @@ async def choose_subject_to_edit_q(call: CallbackQuery):
         return
     await call.message.edit_text(
         "<b>✏️ TEST SAVOLINI TAHRIRLASH</b>\n\nQaysi fan savollarini tahrirlamoqchisiz?",
-        reply_markup=get_subjects_keyboard(action_prefix="adm_eq_sub"),
+        reply_markup=await _dynamic_subjects_keyboard("adm_eq_sub"),
         parse_mode="HTML"
     )
     await call.answer()
@@ -879,8 +1007,10 @@ async def admin_question_action(call: CallbackQuery, state: FSMContext):
         text = (
             f"<b>✏️ SAVOL #{q['id']} NI TAHRIRLASH</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"📚 <b>Fan:</b> {escape_html(q.get('subject_name', ''))}\n"
-            f"📂 <b>Bo'lim:</b> {escape_html(cat_title)} | 📌 <b>Mavzu:</b> {escape_html(q.get('topic', 'Umumiy'))}\n"
+            f"🎓 <b>Sinf:</b> {escape_html(q.get('grade', 'Umumiy'))} | 📚 <b>Fan:</b> {escape_html(q.get('subject_name', ''))}\n"
+            f"📂 <b>Bo'lim:</b> {escape_html(cat_title)}\n"
+            f"🗂 <b>Bob:</b> {escape_html(q.get('chapter', 'Umumiy bob'))} | 📌 <b>Mavzu:</b> {escape_html(q.get('topic', 'Umumiy'))}\n"
+            f"⚡ <b>Qiyinlik:</b> {escape_html(q.get('difficulty', 'o‘rta'))} | 📖 <b>Manba:</b> {escape_html(q.get('source', ''))}\n"
             f"❓ <b>Savol:</b> {escape_html(q['question_text'])}\n"
             f"A) {escape_html(q['option_a'])}\n"
             f"B) {escape_html(q['option_b'])}\n"
@@ -922,7 +1052,9 @@ async def start_edit_question_field(call: CallbackQuery, state: FSMContext):
 
     prompts = {
         "text": (AdminEditQuestionStates.waiting_for_new_text, "❓ Yangi <b>savol matnini</b> kiriting:"),
+        "chapter": (AdminEditQuestionStates.waiting_for_new_chapter, "🗂 Yangi <b>bob nomini</b> kiriting:"),
         "topic": (AdminEditQuestionStates.waiting_for_new_topic, "📌 Yangi <b>mavzu nomini</b> kiriting:"),
+        "source": (AdminEditQuestionStates.waiting_for_new_source, "📖 Yangi <b>manbani</b> kiriting:"),
         "a": (AdminEditQuestionStates.waiting_for_new_option_a, "🅰️ Yangi <b>A</b> variantini kiriting:"),
         "b": (AdminEditQuestionStates.waiting_for_new_option_b, "🅱️ Yangi <b>B</b> variantini kiriting:"),
         "c": (AdminEditQuestionStates.waiting_for_new_option_c, "🅲 Yangi <b>C</b> variantini kiriting:"),
@@ -934,6 +1066,21 @@ async def start_edit_question_field(call: CallbackQuery, state: FSMContext):
         st, msg = prompts[field]
         await state.set_state(st)
         await call.message.edit_text(msg, reply_markup=get_admin_cancel_keyboard(), parse_mode="HTML")
+    elif field == "grade":
+        classes = await get_school_classes(only_active=True)
+        await state.set_state(AdminEditQuestionStates.waiting_for_new_grade)
+        await call.message.edit_text(
+            "🎓 Yangi <b>sinfni</b> tanlang:",
+            reply_markup=get_test_classes_keyboard(classes, action_prefix="adm_eq_set_grade", include_general=True),
+            parse_mode="HTML"
+        )
+    elif field == "difficulty":
+        await state.set_state(AdminEditQuestionStates.waiting_for_new_difficulty)
+        await call.message.edit_text(
+            "⚡ Yangi <b>qiyinlik darajasini</b> tanlang:",
+            reply_markup=get_admin_difficulty_keyboard(action_prefix="adm_eq_set_diff"),
+            parse_mode="HTML"
+        )
     elif field == "category":
         await state.set_state(AdminEditQuestionStates.waiting_for_new_category)
         await call.message.edit_text(
@@ -954,6 +1101,55 @@ async def start_edit_question_field(call: CallbackQuery, state: FSMContext):
             parse_mode="HTML"
         )
     await call.answer()
+
+
+@router.callback_query(AdminEditQuestionStates.waiting_for_new_grade, F.data.startswith("adm_eq_set_grade:"))
+async def save_edited_q_grade(call: CallbackQuery, state: FSMContext):
+    cls_id = int(call.data.split(":")[1])
+    if cls_id == 0:
+        grade_name = "Umumiy"
+    else:
+        cls = await get_school_class_by_id(cls_id)
+        grade_name = cls["name"] if cls else "Umumiy"
+    q_id = (await state.get_data()).get("edit_q_id")
+    await update_question(q_id, grade=grade_name)
+    await state.clear()
+    await call.message.edit_text(
+        f"✅ Savol sinfi <b>{escape_html(grade_name)}</b> ga yangilandi!",
+        reply_markup=get_admin_main_keyboard(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(AdminEditQuestionStates.waiting_for_new_difficulty, F.data.startswith("adm_eq_set_diff:"))
+async def save_edited_q_diff(call: CallbackQuery, state: FSMContext):
+    diff = call.data.split(":")[1]
+    q_id = (await state.get_data()).get("edit_q_id")
+    await update_question(q_id, difficulty=diff)
+    await state.clear()
+    await call.message.edit_text(
+        f"✅ Qiyinlik darajasi <b>{escape_html(diff)}</b> ga yangilandi!",
+        reply_markup=get_admin_main_keyboard(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminEditQuestionStates.waiting_for_new_chapter)
+async def save_edited_q_chapter(message: Message, state: FSMContext):
+    q_id = (await state.get_data()).get("edit_q_id")
+    await update_question(q_id, chapter=message.text.strip())
+    await state.clear()
+    await message.answer("✅ Savol bobi yangilandi!", reply_markup=get_admin_main_keyboard())
+
+
+@router.message(AdminEditQuestionStates.waiting_for_new_source)
+async def save_edited_q_source(message: Message, state: FSMContext):
+    q_id = (await state.get_data()).get("edit_q_id")
+    await update_question(q_id, source=message.text.strip())
+    await state.clear()
+    await message.answer("✅ Savol manbasi yangilandi!", reply_markup=get_admin_main_keyboard())
 
 
 @router.callback_query(AdminEditQuestionStates.waiting_for_new_category, F.data.startswith("adm_eq_set_cat:"))
@@ -1283,3 +1479,503 @@ async def execute_broadcast(message: Message, state: FSMContext, bot: Bot):
         reply_markup=get_admin_main_keyboard(),
         parse_mode="HTML"
     )
+
+
+# ==================== SINFLARNI BOSHQARISH (ADMIN) ====================
+
+@router.callback_query(F.data == "admin:classes_menu")
+async def admin_classes_menu(call: CallbackQuery, state: FSMContext):
+    """Sinflarni ko'rish, qo'shish va tahrirlash menyusi."""
+    if not is_admin(call.from_user.id):
+        return
+    await state.clear()
+    classes = await get_school_classes(only_active=False)
+    counts_rows = await get_question_counts_by_grade()
+    cnt_map = {r["grade"]: r["questions_count"] for r in counts_rows}
+
+    lines = ["<b>🏫 SINFLARNI BOSHQARISH</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    builder = InlineKeyboardBuilder()
+    for c in classes:
+        st_icon = "✅" if c["is_active"] else "🚫"
+        q_cnt = cnt_map.get(c["name"], 0)
+        lines.append(f"{st_icon} <b>{escape_html(c['name'])}</b> — {q_cnt} ta savol")
+        builder.button(text=f"✏️ {c['name']}", callback_data=f"adm_cls:edit:{c['id']}")
+        builder.button(
+            text=("🚫 O‘chirish" if c["is_active"] else "✅ Yoqish"),
+            callback_data=f"adm_cls:toggle:{c['id']}"
+        )
+
+    builder.adjust(2)
+    builder.row(InlineKeyboardButton(text="➕ Yangi sinf qo‘shish", callback_data="adm_cls:add"))
+    builder.row(InlineKeyboardButton(text="🔙 Admin panelga", callback_data="admin:menu"))
+
+    await call.message.edit_text("\n".join(lines), reply_markup=builder.as_markup(), parse_mode="HTML")
+    await call.answer()
+
+
+@router.callback_query(F.data == "adm_cls:add")
+async def admin_add_class_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    await state.set_state(AdminManageClassStates.waiting_for_new_class_name)
+    await call.message.edit_text(
+        "<b>➕ YANGI SINF QO‘SHISH</b>\n\n"
+        "Yangi sinf nomini kiriting (masalan: <i>12-sinf</i> yoki <i>Akademik litsey</i>):",
+        reply_markup=get_admin_cancel_keyboard(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminManageClassStates.waiting_for_new_class_name)
+async def admin_add_class_save(message: Message, state: FSMContext):
+    name = message.text.strip()
+    await add_school_class(name)
+    await state.clear()
+    await message.answer(
+        f"✅ Yangi sinf qo‘shildi: <b>{escape_html(name)}</b>",
+        reply_markup=get_admin_main_keyboard(),
+        parse_mode="HTML"
+    )
+
+
+@router.callback_query(F.data.startswith("adm_cls:edit:"))
+async def admin_edit_class_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    cls_id = int(call.data.split(":")[2])
+    cls = await get_school_class_by_id(cls_id)
+    if not cls:
+        await call.answer("Sinf topilmadi!", show_alert=True)
+        return
+    await state.update_data(edit_class_id=cls_id)
+    await state.set_state(AdminManageClassStates.waiting_for_rename_class)
+    await call.message.edit_text(
+        f"<b>✏️ SINF NOMINI TAHRIRLASH</b>\n\n"
+        f"Hozirgi nom: <b>{escape_html(cls['name'])}</b>\n"
+        f"Yangi nomni kiriting (barcha savol va foydalanuvchilarda ham yangilanadi):",
+        reply_markup=get_admin_cancel_keyboard(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminManageClassStates.waiting_for_rename_class)
+async def admin_edit_class_save(message: Message, state: FSMContext):
+    cls_id = (await state.get_data()).get("edit_class_id")
+    new_name = message.text.strip()
+    await rename_school_class(cls_id, new_name)
+    await state.clear()
+    await message.answer(
+        f"✅ Sinf nomi muvaffaqiyatli yangilandi: <b>{escape_html(new_name)}</b>",
+        reply_markup=get_admin_main_keyboard(),
+        parse_mode="HTML"
+    )
+
+
+@router.callback_query(F.data.startswith("adm_cls:toggle:"))
+async def admin_toggle_class(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    cls_id = int(call.data.split(":")[2])
+    await toggle_school_class_active(cls_id)
+    await admin_classes_menu(call, state)
+
+
+# ==================== FAN QO'SHISH (ADMIN) ====================
+
+@router.callback_query(F.data == "admin:add_subject")
+async def admin_add_subject_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    await state.set_state(AdminAddSubjectStates.waiting_for_subject_name)
+    await call.message.edit_text(
+        "<b>➕ YANGI FAN QO‘SHISH (1/2)</b>\n\n"
+        "Yangi fan nomini kiriting (masalan: <i>Astronomiya</i>):",
+        reply_markup=get_admin_cancel_keyboard(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminAddSubjectStates.waiting_for_subject_name)
+async def admin_add_subject_name(message: Message, state: FSMContext):
+    await state.update_data(new_sub_name=message.text.strip())
+    await state.set_state(AdminAddSubjectStates.waiting_for_subject_icon)
+    await message.answer(
+        "<b>➕ YANGI FAN QO‘SHISH (2/2)</b>\n\n"
+        "Fan uchun emoji ikonka yuboring (masalan: 🔭 yoki standart 📘 uchun '.' yuboring):",
+        reply_markup=get_admin_cancel_keyboard(),
+        parse_mode="HTML"
+    )
+
+
+@router.message(AdminAddSubjectStates.waiting_for_subject_icon)
+async def admin_add_subject_save(message: Message, state: FSMContext):
+    icon = message.text.strip()
+    if icon == ".":
+        icon = "📘"
+    name = (await state.get_data()).get("new_sub_name", "Yangi fan")
+    await add_subject(name=name, icon=icon)
+    await state.clear()
+    await message.answer(
+        f"✅ Yangi fan qo‘shildi: {icon} <b>{escape_html(name)}</b>",
+        reply_markup=get_admin_main_keyboard(),
+        parse_mode="HTML"
+    )
+
+
+# ==================== MAVZU VA BOBLARNI BOSHQARISH (ADMIN) ====================
+
+@router.callback_query(F.data == "admin:units_menu")
+async def admin_units_choose_grade(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    classes = await get_school_classes(only_active=True)
+    await call.message.edit_text(
+        "<b>🗂 MAVZU VA BOBLARNI BOSHQARISH</b>\n\nQaysi sinf uchun bob va mavzularni boshqarmoqchisiz?",
+        reply_markup=get_test_classes_keyboard(classes, action_prefix="adm_unit_gr", include_general=True),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm_unit_gr:"))
+async def admin_units_choose_subject(call: CallbackQuery, state: FSMContext):
+    cls_id = int(call.data.split(":")[1])
+    grade = "Umumiy" if cls_id == 0 else ((await get_school_class_by_id(cls_id) or {}).get("name", "Umumiy"))
+    await state.update_data(unit_grade=grade)
+    await call.message.edit_text(
+        f"<b>🗂 MAVZU VA BOBLAR</b> | 🎓 <b>{escape_html(grade)}</b>\n\nFanni tanlang:",
+        reply_markup=await _dynamic_subjects_keyboard("adm_unit_sub"),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm_unit_sub:"))
+async def admin_units_overview(call: CallbackQuery, state: FSMContext):
+    sub_id = int(call.data.split(":")[1])
+    data = await state.get_data()
+    grade = data.get("unit_grade", "Umumiy")
+    await state.update_data(unit_subject_id=sub_id)
+
+    sub = await get_subject_by_id(sub_id)
+    chapters = await get_chapters_by_grade_subject(sub_id, grade)
+    topics = await get_topics_by_grade_subject(sub_id, grade)
+    await state.update_data(
+        unit_chapters=[c["chapter"] for c in chapters],
+        unit_topics=[t["topic"] for t in topics],
+    )
+
+    lines = [
+        f"<b>🗂 BOB VA MAVZULAR: {escape_html(grade)} — {escape_html(sub['name'] if sub else '')}</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"<b>Boblar ({len(chapters)} ta):</b>"
+    ]
+    for c in chapters[:10]:
+        lines.append(f"  🗂 {escape_html(c['chapter'])} ({c['cnt']} savol)")
+    lines.append(f"\n<b>Mavzular ({len(topics)} ta):</b>")
+    for t in topics[:10]:
+        lines.append(f"  📌 {escape_html(t['topic'])} ({t['cnt']} savol)")
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="➕ Yangi bob va mavzu qo‘shish", callback_data="adm_unit:add")
+    if chapters:
+        builder.button(text="✏️ Bob nomini o‘zgartirish", callback_data="adm_unit:ren_chap_list")
+    if topics:
+        builder.button(text="✏️ Mavzu nomini o‘zgartirish", callback_data="adm_unit:ren_top_list")
+    builder.adjust(1)
+    builder.row(InlineKeyboardButton(text="🔙 Admin panelga", callback_data="admin:menu"))
+
+    await call.message.edit_text("\n".join(lines), reply_markup=builder.as_markup(), parse_mode="HTML")
+    await call.answer()
+
+
+@router.callback_query(F.data == "adm_unit:add")
+async def admin_unit_add_start(call: CallbackQuery, state: FSMContext):
+    await state.set_state(AdminManageUnitStates.waiting_for_chapter_name)
+    await call.message.edit_text(
+        "<b>➕ YANGI BOB VA MAVZU QO‘SHISH (1/2)</b>\n\nBob nomini kiriting:",
+        reply_markup=get_admin_cancel_keyboard(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminManageUnitStates.waiting_for_chapter_name)
+async def admin_unit_add_chapter(message: Message, state: FSMContext):
+    await state.update_data(new_unit_chapter=message.text.strip())
+    await state.set_state(AdminManageUnitStates.waiting_for_topic_name)
+    await message.answer(
+        "<b>➕ YANGI BOB VA MAVZU QO‘SHISH (2/2)</b>\n\nMavzu nomini kiriting:",
+        reply_markup=get_admin_cancel_keyboard(),
+        parse_mode="HTML"
+    )
+
+
+@router.message(AdminManageUnitStates.waiting_for_topic_name)
+async def admin_unit_add_save(message: Message, state: FSMContext):
+    data = await state.get_data()
+    grade = data.get("unit_grade", "Umumiy")
+    sub_id = data.get("unit_subject_id", 1)
+    chap = data.get("new_unit_chapter", "Umumiy bob")
+    top = message.text.strip()
+    await add_curriculum_unit(grade, sub_id, chap, top)
+    await state.clear()
+    await message.answer(
+        f"✅ Qo‘shildi!\n🎓 {escape_html(grade)} | 🗂 {escape_html(chap)} | 📌 {escape_html(top)}",
+        reply_markup=get_admin_main_keyboard(),
+        parse_mode="HTML"
+    )
+
+
+@router.callback_query(F.data.in_({"adm_unit:ren_chap_list", "adm_unit:ren_top_list"}))
+async def admin_unit_pick_rename(call: CallbackQuery, state: FSMContext):
+    is_chap = call.data.endswith("ren_chap_list")
+    data = await state.get_data()
+    items = data.get("unit_chapters" if is_chap else "unit_topics", [])
+    u_type = "chapter" if is_chap else "topic"
+    await state.update_data(rename_unit_type=u_type)
+
+    builder = InlineKeyboardBuilder()
+    for idx, name in enumerate(items[:15]):
+        builder.button(text=f"✏️ {name[:40]}", callback_data=f"adm_unit_ren:{idx}")
+    builder.adjust(1)
+    builder.row(InlineKeyboardButton(text="🔙 Admin panelga", callback_data="admin:menu"))
+    await call.message.edit_text("Qaysi birini qayta nomlamoqchisiz?", reply_markup=builder.as_markup())
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm_unit_ren:"))
+async def admin_unit_ask_new_name(call: CallbackQuery, state: FSMContext):
+    idx = int(call.data.split(":")[1])
+    data = await state.get_data()
+    u_type = data.get("rename_unit_type", "topic")
+    items = data.get("unit_chapters" if u_type == "chapter" else "unit_topics", [])
+    old_name = items[idx] if idx < len(items) else ""
+    await state.update_data(rename_old_name=old_name)
+    await state.set_state(AdminManageUnitStates.waiting_for_rename_unit)
+    await call.message.edit_text(
+        f"Eski nom: <b>{escape_html(old_name)}</b>\nYangi nomni kiriting:",
+        reply_markup=get_admin_cancel_keyboard(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminManageUnitStates.waiting_for_rename_unit)
+async def admin_unit_save_rename(message: Message, state: FSMContext):
+    data = await state.get_data()
+    cnt = await rename_curriculum_unit(
+        grade=data.get("unit_grade", "Umumiy"),
+        subject_id=data.get("unit_subject_id", 1),
+        old_name=data.get("rename_old_name", ""),
+        new_name=message.text.strip(),
+        unit_type=data.get("rename_unit_type", "topic")
+    )
+    await state.clear()
+    await message.answer(
+        f"✅ Nom muvaffaqiyatli yangilandi ({cnt} ta savolda ham o‘zgardi)!",
+        reply_markup=get_admin_main_keyboard()
+    )
+
+
+# ==================== OMMAVIY YUKLASH VA CSV / EXCEL IMPORT ====================
+
+@router.callback_query(F.data == "admin:bulk_import")
+async def admin_bulk_import_menu(call: CallbackQuery, state: FSMContext):
+    """CSV/Excel import va ommaviy yuklash menyusi."""
+    if not is_admin(call.from_user.id):
+        return
+    await state.set_state(AdminBulkImportStates.waiting_for_file)
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="📄 Namuna CSV shablon", callback_data="adm_tpl:csv")
+    builder.button(text="📊 Namuna Excel (.xlsx) shablon", callback_data="adm_tpl:xlsx")
+    builder.button(text="✍️ Matn orqali ommaviy yuklash", callback_data="adm_bulk_text")
+    builder.button(text="❌ Bekor qilish", callback_data="admin:cancel")
+    builder.adjust(1)
+
+    await call.message.edit_text(
+        "<b>📥 OMMAVIY SAVOL YUKLASH (CSV / EXCEL / MATN)</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "1️⃣ Avval namuna shablonlardan birini yuklab oling (<b>CSV</b> yoki <b>Excel .xlsx</b>).\n"
+        "2️⃣ Ustunlar: <code>grade, subject, category, chapter, topic, question_text, option_a, option_b, option_c, option_d, correct_option, difficulty, source, explanation</code>\n"
+        "3️⃣ To‘ldirilgan <b>.csv</b> yoki <b>.xlsx</b> faylni shu yerga hujjat (Document) sifatida yuboring!\n\n"
+        "<i>♻️ Bir xil savollar avtomatik aniqlanadi va bazaga takroran yuklanmaydi.</i>",
+        reply_markup=builder.as_markup(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm_tpl:"))
+async def send_import_template(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    fmt = call.data.split(":")[1]
+    if fmt == "xlsx":
+        raw = generate_xlsx_template_bytes()
+        doc = BufferedInputFile(raw, filename="namuna_savollar.xlsx")
+    else:
+        raw = generate_csv_template_bytes()
+        doc = BufferedInputFile(raw, filename="namuna_savollar.csv")
+    await call.message.answer_document(
+        document=doc,
+        caption="📥 Namuna shablon fayli. Shu formatda to‘ldirib botga yuboring!"
+    )
+    await call.answer()
+
+
+@router.message(AdminBulkImportStates.waiting_for_file, F.document)
+async def process_import_document(message: Message, state: FSMContext, bot: Bot):
+    """Yuborilgan CSV yoki Excel (.xlsx) fayldan savollarni bazaga import qilish."""
+    doc = message.document
+    fname = (doc.file_name or "").lower()
+    if not (fname.endswith(".csv") or fname.endswith(".xlsx")):
+        await message.answer("⚠️ Faqat <b>.csv</b> yoki <b>.xlsx</b> fayllar qo‘llab-quvvatlanadi!", parse_mode="HTML")
+        return
+
+    file_obj = await bot.get_file(doc.file_id)
+    buf = io.BytesIO()
+    await bot.download_file(file_obj.file_path, destination=buf)
+    raw_bytes = buf.getvalue()
+
+    subs = await get_subjects(only_active=False)
+    sub_map = {s["name"]: s["id"] for s in subs}
+
+    try:
+        if fname.endswith(".xlsx"):
+            rows = parse_xlsx_questions(raw_bytes, sub_map)
+        else:
+            rows = parse_csv_questions(raw_bytes, sub_map)
+    except Exception as exc:
+        await message.answer(f"❌ Faylni o‘qishda xatolik: {escape_html(str(exc))}", parse_mode="HTML")
+        return
+
+    if not rows:
+        await message.answer("⚠️ Faylda mos savollar topilmadi. Namuna shablon ustunlarini tekshiring.")
+        return
+
+    report = await bulk_import_questions(rows)
+    await state.clear()
+
+    err_txt = ""
+    if report["error_details"]:
+        err_txt = "\n\n<b>Xato qatorlar namunasi:</b>\n" + "\n".join(escape_html(e) for e in report["error_details"])
+
+    await message.answer(
+        f"📥 <b>IMPORT YAKUNLANDI!</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"✅ Bazaga qo‘shildi: <b>{report['added']} ta</b>\n"
+        f"♻️ Takroriy (o‘tkazib yuborildi): <b>{report['duplicates']} ta</b>\n"
+        f"⚠️ Xato qatorlar: <b>{report['errors']} ta</b>"
+        f"{err_txt}",
+        reply_markup=get_admin_main_keyboard(),
+        parse_mode="HTML"
+    )
+
+
+@router.callback_query(F.data == "adm_bulk_text")
+async def start_bulk_text_import(call: CallbackQuery, state: FSMContext):
+    classes = await get_school_classes(only_active=True)
+    await state.set_state(AdminBulkImportStates.waiting_for_bulk_text_meta)
+    await call.message.edit_text(
+        "<b>✍️ MATN ORQALI OMMAVIY YUKLASH (1/2)</b>\n\nSinfni tanlang:",
+        reply_markup=get_test_classes_keyboard(classes, action_prefix="adm_bt_gr", include_general=True),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(AdminBulkImportStates.waiting_for_bulk_text_meta, F.data.startswith("adm_bt_gr:"))
+async def bulk_text_pick_sub(call: CallbackQuery, state: FSMContext):
+    cls_id = int(call.data.split(":")[1])
+    grade = "Umumiy" if cls_id == 0 else ((await get_school_class_by_id(cls_id) or {}).get("name", "Umumiy"))
+    await state.update_data(bt_grade=grade)
+    await call.message.edit_text(
+        f"🎓 Sinf: <b>{escape_html(grade)}</b>\nEndi fanni tanlang:",
+        reply_markup=await _dynamic_subjects_keyboard("adm_bt_sub"),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(AdminBulkImportStates.waiting_for_bulk_text_meta, F.data.startswith("adm_bt_sub:"))
+async def bulk_text_ask_lines(call: CallbackQuery, state: FSMContext):
+    sub_id = int(call.data.split(":")[1])
+    await state.update_data(bt_subject_id=sub_id)
+    await state.set_state(AdminBulkImportStates.waiting_for_bulk_text)
+    await call.message.edit_text(
+        "<b>✍️ SAVOLLARNI YUBORING</b>\n\n"
+        "Har bir qator bitta savol (<code>|</code> bilan ajratilgan):\n"
+        "<code>Savol matni | A | B | C | D | To'g'ri(A/B/C/D) | Batafsil izoh</code>\n\n"
+        "Misol:\n<code>2 + 2 = ? | 3 | 4 | 5 | 6 | B | 2 ga 2 ni qo'shsa 4 bo'ladi</code>",
+        reply_markup=get_admin_cancel_keyboard(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminBulkImportStates.waiting_for_bulk_text)
+async def process_bulk_text_lines(message: Message, state: FSMContext):
+    data = await state.get_data()
+    rows = parse_bulk_text_questions(
+        text=message.text or "",
+        subject_id=data.get("bt_subject_id", 1),
+        grade=data.get("bt_grade", "Umumiy")
+    )
+    if not rows:
+        await message.answer("⚠️ Formatga mos qator topilmadi. Qaytadan yuboring:")
+        return
+    report = await bulk_import_questions(rows)
+    await state.clear()
+    await message.answer(
+        f"✅ Qo‘shildi: <b>{report['added']} ta</b> | ♻️ Dublikat: <b>{report['duplicates']} ta</b> | ⚠️ Xato: <b>{report['errors']} ta</b>",
+        reply_markup=get_admin_main_keyboard(),
+        parse_mode="HTML"
+    )
+
+
+# ==================== SINFLAR BO'YICHA TESTLAR SONI ====================
+
+@router.callback_query(F.data == "admin:grade_stats")
+async def admin_grade_question_stats(call: CallbackQuery):
+    """Har bir sinf bo'yicha test savollari sonini ko'rish."""
+    if not is_admin(call.from_user.id):
+        return
+    rows = await get_question_counts_by_grade()
+    lines = ["<b>📋 HAR BIR SINF BO‘YICHA TESTLAR SONI</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    total = 0
+    builder = InlineKeyboardBuilder()
+    for r in rows:
+        cnt = r["questions_count"]
+        total += cnt
+        lines.append(f"🎓 <b>{escape_html(r['grade'])}:</b> <b>{cnt}</b> ta savol")
+        if r["id"] > 0:
+            builder.button(text=f"📊 {r['grade']} ({cnt})", callback_data=f"adm_gstat:{r['id']}")
+    lines.append(f"\n📚 <b>Jami bazada:</b> <b>{total}</b> ta savol")
+
+    builder.adjust(2)
+    builder.row(InlineKeyboardButton(text="🔙 Admin panelga", callback_data="admin:menu"))
+    await call.message.edit_text("\n".join(lines), reply_markup=builder.as_markup(), parse_mode="HTML")
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm_gstat:"))
+async def admin_single_grade_breakdown(call: CallbackQuery):
+    cls_id = int(call.data.split(":")[1])
+    cls = await get_school_class_by_id(cls_id)
+    grade = cls["name"] if cls else "5-sinf"
+    subs = await get_grade_subject_breakdown(grade)
+    lines = [f"<b>📊 {escape_html(grade).upper()} — FANLAR KESIMIDA</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    for s in subs:
+        lines.append(f"{s['icon']} <b>{escape_html(s['name'])}:</b> {s['questions_count']} ta savol")
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="⬅️ Sinflar statistikasi", callback_data="admin:grade_stats")
+    builder.button(text="🔙 Admin panelga", callback_data="admin:menu")
+    builder.adjust(1)
+    await call.message.edit_text("\n".join(lines), reply_markup=builder.as_markup(), parse_mode="HTML")
+    await call.answer()

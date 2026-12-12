@@ -8,7 +8,9 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
 from config import DB_PATH
+from utils.constants import DEFAULT_CLASSES, compute_question_hash
 from .seed_questions import seed_milliy_sertifikat_questions
+from .seed_grade_questions import seed_grade_curriculum_questions
 
 logger = logging.getLogger(__name__)
 
@@ -90,14 +92,37 @@ async def init_db():
             )
         """)
 
+        # 1b. Sinflar jadvali (Admin tomonidan boshqariladigan)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS school_classes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                sort_order INTEGER DEFAULT 0,
+                is_active INTEGER DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # Boshlang'ich sinflarni kiritish (5-sinf .. 11-sinf)
+        cls_cnt = (await (await db.execute("SELECT COUNT(*) as cnt FROM school_classes")).fetchone())["cnt"]
+        if cls_cnt == 0:
+            for cls_name, order in DEFAULT_CLASSES:
+                await db.execute(
+                    "INSERT OR IGNORE INTO school_classes (name, sort_order, is_active) VALUES (?, ?, 1)",
+                    (cls_name, order)
+                )
+
         # 4. Test savollari jadvali
         await db.execute("""
             CREATE TABLE IF NOT EXISTS questions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 subject_id INTEGER NOT NULL,
+                grade TEXT DEFAULT 'Umumiy',
                 category TEXT DEFAULT 'namunaviy',
+                chapter TEXT DEFAULT 'Umumiy bob',
                 topic TEXT DEFAULT 'Umumiy',
-                difficulty TEXT DEFAULT 'medium',
+                difficulty TEXT DEFAULT 'o''rta',
+                source TEXT DEFAULT 'Milliy sertifikat bazasi',
                 points INTEGER DEFAULT 2,
                 question_text TEXT NOT NULL,
                 option_a TEXT NOT NULL,
@@ -106,21 +131,66 @@ async def init_db():
                 option_d TEXT NOT NULL,
                 correct_option TEXT NOT NULL, -- 'A', 'B', 'C', 'D'
                 explanation TEXT DEFAULT '',
+                question_hash TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (subject_id) REFERENCES subjects (id) ON DELETE CASCADE
             )
         """)
 
         for alter_sql in [
+            "ALTER TABLE questions ADD COLUMN grade TEXT DEFAULT 'Umumiy'",
             "ALTER TABLE questions ADD COLUMN category TEXT DEFAULT 'namunaviy'",
+            "ALTER TABLE questions ADD COLUMN chapter TEXT DEFAULT 'Umumiy bob'",
             "ALTER TABLE questions ADD COLUMN topic TEXT DEFAULT 'Umumiy'",
-            "ALTER TABLE questions ADD COLUMN difficulty TEXT DEFAULT 'medium'",
+            "ALTER TABLE questions ADD COLUMN difficulty TEXT DEFAULT 'o''rta'",
+            "ALTER TABLE questions ADD COLUMN source TEXT DEFAULT 'Milliy sertifikat bazasi'",
             "ALTER TABLE questions ADD COLUMN points INTEGER DEFAULT 2",
+            "ALTER TABLE questions ADD COLUMN question_hash TEXT",
         ]:
             try:
                 await db.execute(alter_sql)
             except Exception:
                 pass
+
+        # Mavjud savollarga question_hash to'ldirish va dublikatlarsiz indeks yaratish
+        missing_hash_cur = await db.execute(
+            "SELECT id, subject_id, grade, question_text FROM questions WHERE question_hash IS NULL OR question_hash = ''"
+        )
+        missing_rows = await missing_hash_cur.fetchall()
+        seen_hashes = set()
+        existing_hashes_cur = await db.execute("SELECT question_hash FROM questions WHERE question_hash IS NOT NULL AND question_hash != ''")
+        for r in await existing_hashes_cur.fetchall():
+            seen_hashes.add(r["question_hash"])
+        for r in missing_rows:
+            qh = compute_question_hash(r["subject_id"], r["grade"] or "Umumiy", r["question_text"])
+            if qh in seen_hashes:
+                # Dublikat bo'lsa o'chirib tashlaymiz
+                await db.execute("DELETE FROM questions WHERE id = ?", (r["id"],))
+            else:
+                seen_hashes.add(qh)
+                await db.execute("UPDATE questions SET question_hash = ? WHERE id = ?", (qh, r["id"]))
+
+        # Katta baza (500+ savol/fan/sinf) uchun indekslar
+        await db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_questions_hash ON questions(question_hash) WHERE question_hash IS NOT NULL"
+        )
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_questions_grade_sub_cat ON questions(grade, subject_id, category)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_questions_grade_sub_chap ON questions(grade, subject_id, chapter)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_questions_grade_sub_topic ON questions(grade, subject_id, topic)")
+
+        # 4b. Mavzu va boblar katalogi (Admin boshqaruvi uchun)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS curriculum_units (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                grade TEXT NOT NULL,
+                subject_id INTEGER NOT NULL,
+                chapter TEXT NOT NULL,
+                topic TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(grade, subject_id, chapter, topic),
+                FOREIGN KEY (subject_id) REFERENCES subjects (id) ON DELETE CASCADE
+            )
+        """)
 
         # 5. Test natijalari jadvali
         await db.execute("""
@@ -128,6 +198,7 @@ async def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 subject_id INTEGER NOT NULL,
+                grade TEXT DEFAULT '',
                 category TEXT DEFAULT 'umumiy',
                 test_title TEXT DEFAULT '',
                 total_questions INTEGER NOT NULL,
@@ -144,6 +215,7 @@ async def init_db():
         """)
 
         for alter_sql in [
+            "ALTER TABLE test_results ADD COLUMN grade TEXT DEFAULT ''",
             "ALTER TABLE test_results ADD COLUMN category TEXT DEFAULT 'umumiy'",
             "ALTER TABLE test_results ADD COLUMN test_title TEXT DEFAULT ''",
             "ALTER TABLE test_results ADD COLUMN wrong_answers INTEGER DEFAULT 0",
@@ -155,6 +227,28 @@ async def init_db():
                 await db.execute(alter_sql)
             except Exception:
                 pass
+
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_test_results_user_grade_sub ON test_results(user_id, grade, subject_id)")
+
+        # 5a. Har bir savol bo'yicha urinishlar (qaysi mavzuda ko'p xato qilinayotganini aniqlash)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS question_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                result_id INTEGER,
+                question_id INTEGER NOT NULL,
+                grade TEXT DEFAULT '',
+                subject_id INTEGER NOT NULL,
+                chapter TEXT DEFAULT '',
+                topic TEXT DEFAULT '',
+                is_correct INTEGER NOT NULL,
+                answered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE,
+                FOREIGN KEY (result_id) REFERENCES test_results (id) ON DELETE CASCADE,
+                FOREIGN KEY (subject_id) REFERENCES subjects (id) ON DELETE CASCADE
+            )
+        """)
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_q_attempts_user_topic ON question_attempts(user_id, subject_id, topic)")
 
         # 5b. Kunlik 5 ta savol sessiyalari (streak bilan)
         await db.execute("""
@@ -236,6 +330,8 @@ async def init_db():
         await seed_initial_data(db)
         # Milliy Sertifikat AI test bazasini yuklash / yangilash
         await seed_milliy_sertifikat_questions(db)
+        # 5-11-sinflar uchun dastur savollarini yuklash
+        await seed_grade_curriculum_questions(db)
 
 
 async def seed_initial_data(db: aiosqlite.Connection):

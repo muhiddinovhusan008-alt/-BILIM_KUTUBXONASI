@@ -9,10 +9,14 @@ from .constants import (
     CERT_SUBJECTS,
     CERT_SUBJECT_BY_BTN,
     CERT_SUBJECT_BY_ID,
+    DEFAULT_CLASSES,
+    GRADE_TEST_TYPES,
     TEST_CATEGORIES,
     TEST_CATEGORY_MAP,
+    DIFFICULTY_LEVELS,
     UZBEKISTAN_REGIONS,
     get_certificate_grade,
+    compute_question_hash,
 )
 
 __all__ = [
@@ -24,8 +28,12 @@ __all__ = [
     "CERT_SUBJECTS",
     "CERT_SUBJECT_BY_BTN",
     "CERT_SUBJECT_BY_ID",
+    "DEFAULT_CLASSES",
+    "GRADE_TEST_TYPES",
     "TEST_CATEGORIES",
     "TEST_CATEGORY_MAP",
+    "DIFFICULTY_LEVELS",
     "UZBEKISTAN_REGIONS",
     "get_certificate_grade",
+    "compute_question_hash",
 ]

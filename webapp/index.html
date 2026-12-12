@@ -476,7 +476,9 @@
     const state = {
       boot: null,
       activeNav: 'home',
-      quiz: null, // { subject, category, testTitle, questions, idx, answers: {}, startedAt }
+      activeGrade: localStorage.getItem('ms_ai_grade') || '',
+      shuffleMode: true,
+      quiz: null, // { subject, grade, category, testTitle, questions, idx, answers: {}, startedAt }
       timerId: null,
       rankTab: 'top',
       rankSubjectId: 1,
@@ -511,12 +513,49 @@
     }
 
     async function loadBootstrap() {
-      const data = await api('/api/bootstrap');
+      const q = state.activeGrade ? `?grade=${encodeURIComponent(state.activeGrade)}` : '';
+      const data = await api('/api/bootstrap' + q);
       state.boot = data;
+      if (data.active_grade) {
+        state.activeGrade = data.active_grade;
+        localStorage.setItem('ms_ai_grade', data.active_grade);
+      }
       if (data.user) {
         document.getElementById('pill-score').textContent = `⭐️ ${data.user.total_score}`;
         document.getElementById('pill-streak').textContent = `🔥 ${data.user.streak_days}`;
       }
+    }
+
+    async function chooseGrade(gradeName) {
+      state.activeGrade = gradeName;
+      localStorage.setItem('ms_ai_grade', gradeName);
+      if (tg && tg.initData) {
+        await api('/api/profile/grade', { method: 'POST', body: JSON.stringify({ grade: gradeName }) });
+      }
+      await goHome();
+    }
+
+    async function showGradePicker() {
+      stopTimer();
+      await loadBootstrap();
+      const classes = (state.boot && state.boot.classes) || [];
+      const btns = classes.map(c => `
+        <button class="quick-btn" style="justify-content:center;${state.activeGrade===c.name?'border-color:#38bdf8;background:rgba(37,99,235,0.28);':''}"
+                onclick="chooseGrade('${esc(c.name).replace(/'/g, "\\'")}')">
+          🎓 ${esc(c.name)}
+        </button>
+      `).join('');
+
+      document.getElementById('view-root').innerHTML = `
+        ${state.activeGrade ? `<button class="back-btn" onclick="goHome()">⬅️ Bosh sahifa</button>` : ''}
+        <div class="card hero-card">
+          <div style="font-size:19px;font-weight:800;margin-bottom:6px;">🎓 Sinfingizni tanlang</div>
+          <div class="muted" style="margin-bottom:12px;">
+            Tanlangan sinf profilingizda saqlanadi va faqat shu sinfga tegishli testlar ko‘rsatiladi. Istalgan vaqtda o‘zgartirishingiz mumkin.
+          </div>
+          <div class="quick-grid">${btns}</div>
+        </div>
+      `;
     }
 
     async function goHome() {
@@ -524,28 +563,46 @@
       setNav('home');
       await loadBootstrap();
       const b = state.boot;
+      if (!state.activeGrade) {
+        showGradePicker();
+        return;
+      }
+
       const d5 = b.daily5 || {};
       const userName = b.user ? esc(b.user.full_name) : "O'quvchi";
+      const classes = b.classes || [];
+
+      const gradeChips = classes.map(c => `
+        <button class="tab-chip ${state.activeGrade === c.name ? 'active' : ''}"
+                onclick="chooseGrade('${esc(c.name).replace(/'/g, "\\'")}')">
+          🎓 ${esc(c.name)}
+        </button>
+      `).join('');
 
       const subjectsHtml = b.subjects.map((s, idx) => `
-        <div class="subject-card ${idx === b.subjects.length - 1 ? 'wide' : ''}" onclick="openSubject(${s.id})">
+        <div class="subject-card ${idx === b.subjects.length - 1 && b.subjects.length % 2 === 1 ? 'wide' : ''}" onclick="openSubject(${s.id})">
           <div style="display:flex;align-items:center;gap:10px;">
             <div class="sub-icon">${s.icon}</div>
             <div>
               <div class="sub-name">${esc(s.name)}</div>
-              <div class="sub-meta">${s.total_questions} ta savol • 6 bo‘lim</div>
+              <div class="sub-meta">${s.total_questions} ta savol • ${esc(state.activeGrade)}</div>
             </div>
           </div>
-          ${idx === b.subjects.length - 1 ? '<span style="color:#38bdf8;font-weight:700;font-size:13px;">Kirish →</span>' : ''}
+          ${idx === b.subjects.length - 1 && b.subjects.length % 2 === 1 ? '<span style="color:#38bdf8;font-weight:700;font-size:13px;">Kirish →</span>' : ''}
         </div>
       `).join('');
 
       document.getElementById('view-root').innerHTML = `
+        <div class="tabs">${gradeChips}</div>
+
         <div class="card hero-card">
-          <div style="font-size:12px;color:#7dd3fc;font-weight:700;margin-bottom:4px;">👋 Assalomu alaykum, ${userName}</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+            <span style="font-size:12px;color:#7dd3fc;font-weight:700;">👋 ${userName}</span>
+            <span class="pill" style="cursor:pointer;" onclick="showGradePicker()">🎓 ${esc(state.activeGrade)} 🔄</span>
+          </div>
           <div style="font-size:19px;font-weight:800;margin-bottom:6px;">Milliy sertifikatga tayyormisiz?</div>
           <div class="muted" style="margin-bottom:13px;">
-            Har kuni 5 ta savol yeching, seriyangizni saqlang va viloyatlar TOP-10 reytingiga kiring!
+            Tanlangan sinf bo‘yicha testlarni ishlang yoki har kuni 5 ta savol yechib seriya yig‘ing!
           </div>
           <button class="btn-primary" onclick="openDaily5()">
             ${d5.is_completed ? '✅ Bugungi kunlik 5 ta savol yakunlandi (Ko‘rish)' : '📅 Kunlik 5 ta savolni boshlash (' + (d5.current_index || 0) + '/5)'}
@@ -553,8 +610,8 @@
         </div>
 
         <div class="section-title">
-          <span>📚 Asosiy fanlar (7 ta)</span>
-          <span class="muted">Milliy sertifikat</span>
+          <span>📚 Fanlar (${esc(state.activeGrade)})</span>
+          <span class="muted" style="cursor:pointer;color:#38bdf8;" onclick="showGradePicker()">Sinfni o‘zgartirish</span>
         </div>
         <div class="subject-grid">${subjectsHtml}</div>
 
@@ -571,7 +628,8 @@
     async function openSubject(subjectId) {
       stopTimer();
       setNav('home');
-      const data = await api(`/api/subject/${subjectId}`);
+      const gq = state.activeGrade ? `?grade=${encodeURIComponent(state.activeGrade)}` : '';
+      const data = await api(`/api/subject/${subjectId}` + gq);
       const sub = data.subject;
       const cats = state.boot.categories || [];
       const counts = data.counts || {};
@@ -590,25 +648,36 @@
       `).join('');
 
       document.getElementById('view-root').innerHTML = `
-        <button class="back-btn" onclick="goHome()">⬅️ Barcha fanlar</button>
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <button class="back-btn" onclick="goHome()">⬅️ Barcha fanlar</button>
+          <button class="back-btn" onclick="showGradePicker()">🎓 ${esc(state.activeGrade)} 🔄</button>
+        </div>
         <div class="card hero-card">
-          <div style="display:flex;align-items:center;gap:12px;">
-            <div class="sub-icon" style="width:48px;height:48px;font-size:24px;">${sub.icon}</div>
-            <div>
-              <div style="font-size:19px;font-weight:800;">${esc(sub.name)}</div>
-              <div class="muted">Milliy sertifikat tayyorgarlik bo‘limlari</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <div style="display:flex;align-items:center;gap:12px;">
+              <div class="sub-icon" style="width:48px;height:48px;font-size:24px;">${sub.icon}</div>
+              <div>
+                <div style="font-size:19px;font-weight:800;">${esc(sub.name)}</div>
+                <div class="muted">🎓 ${esc(state.activeGrade)} • Jami ${counts.__total__ || 0} ta savol</div>
+              </div>
             </div>
+          </div>
+          <div style="margin-top:10px;display:flex;align-items:center;justify-content:space-between;">
+            <span class="muted">🔀 Savollarni aralashtirish</span>
+            <button class="tab-chip ${state.shuffleMode ? 'active' : ''}" onclick="state.shuffleMode=!state.shuffleMode;openSubject(${subjectId})">
+              ${state.shuffleMode ? '✅ Yoqilgan' : '❌ Tartib bo‘yicha'}
+            </button>
           </div>
         </div>
 
-        <div class="section-title"><span>📂 Test bo‘limlari (6 ta)</span></div>
+        <div class="section-title"><span>📂 Test turlari (${esc(state.activeGrade)})</span></div>
         ${catsHtml}
         <div class="cat-item" onclick="openSubjectCompleted(${subjectId})">
           <div class="cat-left">
             <div class="sub-icon">✅</div>
             <div>
               <div class="cat-title">Ishlangan testlar</div>
-              <div class="cat-desc">Avvalgi urinishlar, foiz va yechimlar tahlili</div>
+              <div class="cat-desc">${esc(state.activeGrade)} bo‘yicha urinishlar va yechimlar</div>
             </div>
           </div>
           <span class="pill">${(data.completed || []).length}</span>
@@ -617,13 +686,61 @@
     }
 
     async function selectCategory(subjectId, category) {
-      const data = await api(`/api/subject/${subjectId}`);
+      const gq = state.activeGrade ? `?grade=${encodeURIComponent(state.activeGrade)}` : '';
+      const data = await api(`/api/subject/${subjectId}` + gq);
       const sub = data.subject;
       const cat = (state.boot.categories || []).find(c => c.key === category) || { title: category, icon: '📝' };
 
-      if (category === 'mavzulashtirilgan' && data.topics && data.topics.length) {
-        const topicsHtml = data.topics.map(t => `
-          <div class="cat-item" onclick="startQuiz(${subjectId}, '${category}', '${esc(t.topic).replace(/'/g, "\\'")}', '${esc(t.topic).replace(/'/g, "\\'")}', 20)">
+      if (category === 'boblar') {
+        const chaps = data.chapters || [];
+        if (!chaps.length) {
+          document.getElementById('view-root').innerHTML = `
+            <button class="back-btn" onclick="openSubject(${subjectId})">⬅️ Ortga</button>
+            <div class="card" style="text-align:center;">
+              <div style="font-size:32px;margin-bottom:8px;">📭</div>
+              <div style="font-weight:700;">${esc(state.activeGrade)} ${esc(sub.name)} uchun boblar bo‘yicha savollar hali kiritilmagan</div>
+            </div>
+          `;
+          return;
+        }
+        const chapsHtml = chaps.map(c => `
+          <div class="cat-item" onclick="startQuiz(${subjectId}, 'boblar', '${esc(c.chapter).replace(/'/g, "\\'")}', '', '${esc(c.chapter).replace(/'/g, "\\'")}', 20)">
+            <div class="cat-left">
+              <div class="sub-icon">🗂</div>
+              <div>
+                <div class="cat-title">${esc(c.chapter)}</div>
+                <div class="cat-desc">${c.cnt} ta savol mavjud</div>
+              </div>
+            </div>
+            <span style="color:#38bdf8;font-weight:700;">Boshlash →</span>
+          </div>
+        `).join('');
+
+        document.getElementById('view-root').innerHTML = `
+          <button class="back-btn" onclick="openSubject(${subjectId})">⬅️ ${esc(sub.name)} bo‘limlari</button>
+          <div class="card">
+            <div style="font-size:17px;font-weight:800;margin-bottom:4px;">${sub.icon} ${esc(sub.name)} (${esc(state.activeGrade)}) — Boblar</div>
+            <div class="muted">Bobni tanlang:</div>
+          </div>
+          ${chapsHtml}
+        `;
+        return;
+      }
+
+      if (category === 'mavzulashtirilgan') {
+        const topics = data.topics || [];
+        if (!topics.length) {
+          document.getElementById('view-root').innerHTML = `
+            <button class="back-btn" onclick="openSubject(${subjectId})">⬅️ Ortga</button>
+            <div class="card" style="text-align:center;">
+              <div style="font-size:32px;margin-bottom:8px;">📭</div>
+              <div style="font-weight:700;">${esc(state.activeGrade)} ${esc(sub.name)} uchun mavzulashtirilgan savollar hali kiritilmagan</div>
+            </div>
+          `;
+          return;
+        }
+        const topicsHtml = topics.map(t => `
+          <div class="cat-item" onclick="startQuiz(${subjectId}, '${category}', '', '${esc(t.topic).replace(/'/g, "\\'")}', '${esc(t.topic).replace(/'/g, "\\'")}', 20)">
             <div class="cat-left">
               <div class="sub-icon">📌</div>
               <div>
@@ -638,11 +755,11 @@
         document.getElementById('view-root').innerHTML = `
           <button class="back-btn" onclick="openSubject(${subjectId})">⬅️ ${esc(sub.name)} bo‘limlari</button>
           <div class="card">
-            <div style="font-size:17px;font-weight:800;margin-bottom:4px;">${sub.icon} ${esc(sub.name)} — ${cat.title}</div>
+            <div style="font-size:17px;font-weight:800;margin-bottom:4px;">${sub.icon} ${esc(sub.name)} (${esc(state.activeGrade)}) — ${cat.title}</div>
             <div class="muted">Mavzuni tanlang yoki barchasidan aralash test boshlang:</div>
           </div>
           ${topicsHtml}
-          <button class="btn-primary" onclick="startQuiz(${subjectId}, '${category}', '', '${esc(cat.title)}', 20)">
+          <button class="btn-primary" onclick="startQuiz(${subjectId}, 'aralash', '', '', '${esc(cat.title)}', 20)">
             🎲 Barcha mavzulardan aralash test
           </button>
         `;
@@ -655,17 +772,18 @@
           <button class="back-btn" onclick="openSubject(${subjectId})">⬅️ Ortga</button>
           <div class="card" style="text-align:center;">
             <div style="font-size:32px;margin-bottom:8px;">📭</div>
-            <div style="font-weight:700;">Bu bo‘limda hozircha savollar yo‘q</div>
+            <div style="font-weight:700;">${esc(state.activeGrade)} ${esc(sub.name)} uchun ushbu bo‘limda hozircha savollar yo‘q</div>
           </div>
         `;
         return;
       }
 
-      startQuiz(subjectId, category, '', cat.title, Math.min(20, avail));
+      startQuiz(subjectId, category, '', '', cat.title, Math.min(20, avail));
     }
 
     async function openSubjectCompleted(subjectId) {
-      const data = await api(`/api/subject/${subjectId}`);
+      const gq = state.activeGrade ? `?grade=${encodeURIComponent(state.activeGrade)}` : '';
+      const data = await api(`/api/subject/${subjectId}` + gq);
       const sub = data.subject;
       const list = data.completed || [];
       const rows = list.length ? list.map(r => `
@@ -676,27 +794,36 @@
           </div>
           <span class="pill">${r.percent}% • +${r.score}</span>
         </div>
-      `).join('') : '<div class="card muted" style="text-align:center;">Hali bu fandan test ishlanmagan.</div>';
+      `).join('') : '<div class="card muted" style="text-align:center;">Hali bu sinf va fandan test ishlanmagan.</div>';
 
       document.getElementById('view-root').innerHTML = `
         <button class="back-btn" onclick="openSubject(${subjectId})">⬅️ ${esc(sub.name)} bo‘limlari</button>
-        <div class="section-title"><span>✅ Ishlangan testlar (${esc(sub.name)})</span></div>
+        <div class="section-title"><span>✅ Ishlangan testlar (${esc(state.activeGrade)} • ${esc(sub.name)})</span></div>
         ${rows}
       `;
     }
 
-    async function startQuiz(subjectId, category, topic, testTitle, limit = 10) {
-      const qs = new URLSearchParams({ subject_id: subjectId, category, limit });
+    async function startQuiz(subjectId, category, chapter = '', topic = '', testTitle = 'Test', limit = 20) {
+      const qs = new URLSearchParams({
+        subject_id: subjectId,
+        category,
+        limit,
+        shuffle: state.shuffleMode ? 'true' : 'false'
+      });
+      if (state.activeGrade) qs.set('grade', state.activeGrade);
+      if (chapter) qs.set('chapter', chapter);
       if (topic) qs.set('topic', topic);
+
       const data = await api('/api/questions?' + qs.toString());
       const questions = data.questions || [];
       if (!questions.length) {
-        alert("Bu bo'limda savollar topilmadi.");
+        alert("Tanlangan sinf va bo'limda savollar topilmadi.");
         return;
       }
       const sub = (state.boot.subjects || []).find(s => s.id === subjectId) || { id: subjectId, name: 'Fan', icon: '📘' };
       state.quiz = {
         subject: sub,
+        grade: state.activeGrade,
         category,
         testTitle: testTitle || 'Test',
         questions,
@@ -782,6 +909,7 @@
       const durationSeconds = Math.max(1, Math.floor((Date.now() - qz.startedAt) / 1000));
       const payload = {
         subject_id: qz.subject.id,
+        grade: qz.grade || state.activeGrade || '',
         category: qz.category,
         test_title: qz.testTitle,
         duration_seconds: durationSeconds,
@@ -1007,10 +1135,24 @@
         </div>
       ` : '';
 
+      const weakTopics = (sum && sum.weak_topics) || [];
+      const weakHtml = weakTopics.length ? `
+        <div class="section-title"><span>⚠️ Ko‘p xato qilingan mavzular</span></div>
+        ${weakTopics.map(w => `
+          <div class="cat-item" onclick="startQuiz(${w.subject_id}, 'mavzulashtirilgan', '', '${esc(w.topic).replace(/'/g, "\\'")}', '${esc(w.topic).replace(/'/g, "\\'")}', 15)">
+            <div>
+              <div class="cat-title">${w.subject_icon} ${esc(w.topic)}</div>
+              <div class="cat-desc">${esc(w.grade || '')} • ${w.wrong_count} ta xato (${w.error_rate}%)</div>
+            </div>
+            <span class="pill">🎯 Mashq →</span>
+          </div>
+        `).join('')}
+      ` : '';
+
       const resRows = list.length ? list.map(r => `
         <div class="cat-item" onclick="openResultDetail(${r.id}, null)">
           <div>
-            <div class="cat-title">${r.subject_icon} ${esc(r.subject_name)}</div>
+            <div class="cat-title">${r.subject_icon} ${esc(r.subject_name)} ${r.grade ? `<span class="pill">${esc(r.grade)}</span>` : ''}</div>
             <div class="cat-desc">${esc(r.test_title || r.category)} • ${r.completed_at}</div>
           </div>
           <span class="pill">${r.percent}% • +${r.score}</span>
@@ -1028,6 +1170,7 @@
             <div class="kpi-box"><div class="kpi-val">${sum.total_corr}/${sum.total_q}</div><div class="kpi-lbl">To‘g‘ri javoblar</div></div>
           </div>
         </div>
+        ${weakHtml}
         <div class="section-title"><span>📋 Oxirgi testlar</span></div>
         ${resRows}
       `;

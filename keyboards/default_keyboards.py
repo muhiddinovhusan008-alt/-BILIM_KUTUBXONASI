@@ -24,6 +24,10 @@ def get_main_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
 
     keyboard.extend([
         [
+            KeyboardButton(text="🎓 Sinf bo‘yicha testlar"),
+            KeyboardButton(text="📅 Kunlik 5 ta savol")
+        ],
+        [
             KeyboardButton(text="📐 Matematika"),
             KeyboardButton(text="⚛️ Fizika")
         ],
@@ -37,18 +41,17 @@ def get_main_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
         ],
         [
             KeyboardButton(text="🇬🇧 Ingliz tili"),
-            KeyboardButton(text="📅 Kunlik 5 ta savol")
+            KeyboardButton(text="🏆 Umumiy reyting")
         ],
         [
-            KeyboardButton(text="🏆 Umumiy reyting"),
-            KeyboardButton(text="🌍 Viloyatlar TOP-10")
+            KeyboardButton(text="🌍 Viloyatlar TOP-10"),
+            KeyboardButton(text="📊 Mening natijalarim")
         ],
         [
-            KeyboardButton(text="📊 Mening natijalarim"),
-            KeyboardButton(text="📚 Elektron kutubxona")
+            KeyboardButton(text="📚 Elektron kutubxona"),
+            KeyboardButton(text="👤 Mening profilim")
         ],
         [
-            KeyboardButton(text="👤 Mening profilim"),
             KeyboardButton(text="📩 Admin bilan bog‘lanish")
         ]
     ])

@@ -1,3 +1,4 @@
+from typing import Optional
 from aiogram import Router, F, Bot
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 from aiogram.filters import CommandStart, Command
@@ -8,12 +9,14 @@ from config import ADMIN_IDS, WEBHOOK_URL
 from database import (
     get_or_create_user, get_user, update_user_profile, update_user_region, get_user_rank,
     get_user_stats_summary, get_user_test_results, get_test_result_by_id,
+    get_school_classes, get_school_class_by_id,
     set_user_subscribed_insta, is_user_subscribed_insta
 )
 from keyboards import (
     get_main_keyboard,
     get_cancel_keyboard,
     get_profile_keyboard,
+    get_test_classes_keyboard,
     get_regions_keyboard,
     get_subjects_keyboard,
     get_rating_menu_keyboard,
@@ -233,14 +236,43 @@ async def process_new_name(message: Message, state: FSMContext):
 
 @router.callback_query(F.data == "edit_profile:grade")
 async def start_edit_grade(call: CallbackQuery, state: FSMContext):
-    """Sinfni o'zgartirishni boshlash."""
-    await state.set_state(EditProfileStates.waiting_for_grade)
+    """Sinfni o'zgartirish (tugma orqali tanlash)."""
+    await state.clear()
+    classes = await get_school_classes(only_active=True)
     await call.message.answer(
-        "Iltimos, <b>sinfingizni</b> kiriting (masalan: <i>9-sinf</i> yoki <i>11-A sinf</i>):",
-        reply_markup=get_cancel_keyboard(),
+        "🎓 <b>SINFINGIZNI TANLANG</b>\n\n"
+        "Tanlangan sinf profilingizda saqlanadi va testlar shu sinf bo‘yicha chiqariladi:",
+        reply_markup=get_test_classes_keyboard(classes, action_prefix="set_prof_grade", include_general=False),
         parse_mode="HTML"
     )
     await call.answer()
+
+
+@router.callback_query(F.data.startswith("set_prof_grade:"))
+async def process_set_prof_grade_cb(call: CallbackQuery):
+    """Profildagi sinfni tugma orqali yangilash."""
+    cls_id = int(call.data.split(":")[1])
+    cls = await get_school_class_by_id(cls_id)
+    if not cls:
+        await call.answer("Sinf topilmadi!", show_alert=True)
+        return
+    await update_user_profile(user_id=call.from_user.id, grade=cls["name"])
+    user = await get_user(call.from_user.id)
+    rank_info = await get_user_rank(call.from_user.id)
+    try:
+        await call.message.edit_text(
+            f"✅ Sinfingiz muvaffaqiyatli saqlandi: <b>{escape_html(cls['name'])}</b>\n\n"
+            + format_user_profile(user, rank_info),
+            reply_markup=get_profile_keyboard(),
+            parse_mode="HTML"
+        )
+    except Exception:
+        await call.message.answer(
+            f"✅ Sinfingiz muvaffaqiyatli saqlandi: <b>{escape_html(cls['name'])}</b>",
+            reply_markup=get_profile_keyboard(),
+            parse_mode="HTML"
+        )
+    await call.answer(f"🎓 {cls['name']} saqlandi!")
 
 
 @router.message(EditProfileStates.waiting_for_grade)
@@ -304,7 +336,7 @@ async def process_set_region(call: CallbackQuery):
 
 # ==================== MENING NATIJALARIM ====================
 
-async def _render_my_results(user_id: int):
+async def _render_my_results(user_id: int, state: Optional[FSMContext] = None):
     summary = await get_user_stats_summary(user_id)
     recent = await get_user_test_results(user_id=user_id, limit=8)
     user = summary.get("user", {})
@@ -317,11 +349,13 @@ async def _render_my_results(user_id: int):
     best_pct = summary.get("best_percent", 0)
     total_score = user.get("total_score", 0)
     streak = user.get("streak_days", 0) or 0
+    active_grade = escape_html(user.get("grade") or "Tanlanmagan")
     cert = get_certificate_grade(avg_pct)
 
     lines = [
         "<b>📊 MENING NATIJALARIM — MILLIY SERTIFIKAT AI</b>",
         "━━━━━━━━━━━━━━━━━━━━",
+        f"🎓 <b>Faol sinf:</b> {active_grade}",
         f"🏆 <b>Umumiy o‘rningiz:</b> {rank_info.get('rank', 0)}-o‘rin (jami {rank_info.get('total_users', 0)} nafar)",
         f"⭐️ <b>Umumiy ball:</b> {total_score} ball",
         f"📝 <b>Ishlangan testlar:</b> {tests_done} ta ({total_corr}/{total_q} to‘g‘ri)",
@@ -332,22 +366,39 @@ async def _render_my_results(user_id: int):
 
     by_sub = summary.get("by_subject", [])
     if by_sub:
-        lines.append("\n<b>📚 Fanlar bo‘yicha natijalar:</b>")
-        for s in by_sub[:7]:
+        lines.append("\n<b>📚 Sinf va fanlar bo‘yicha natijalar:</b>")
+        for s in by_sub[:8]:
+            gr_lbl = f" ({escape_html(s['grade'])})" if s.get("grade") else ""
             lines.append(
-                f"  {s['subject_icon']} <b>{escape_html(s['subject_name'])}:</b> "
+                f"  {s['subject_icon']} <b>{escape_html(s['subject_name'])}{gr_lbl}:</b> "
                 f"{s['tests_done']} ta test • o‘rtacha {round(s['avg_percent'] or 0, 1)}% • {s['total_score']} ball"
             )
 
+    weak_topics = summary.get("weak_topics", [])
     builder = InlineKeyboardBuilder()
+    if weak_topics:
+        lines.append("\n<b>⚠️ Ko‘p xato qilingan mavzular (tahlil):</b>")
+        if state:
+            await state.update_data(weak_topics_list=[w["topic"] for w in weak_topics])
+        for idx, w in enumerate(weak_topics[:4]):
+            lines.append(
+                f"  • {w['subject_icon']} <b>{escape_html(w['topic'])}</b> ({escape_html(w.get('grade') or '')}): "
+                f"{w['wrong_count']} ta xato ({w['error_rate']}%)"
+            )
+            builder.button(
+                text=f"🎯 Mashq: {w['topic'][:28]}",
+                callback_data=f"practice_weak:{w['subject_id']}:{idx}"
+            )
+
     if recent:
         lines.append("\n<i>👇 Batafsil yechim va tahlilni ko‘rish uchun testni tanlang:</i>")
         for r in recent[:6]:
             pct = r.get("percent", 0)
             cat_info = TEST_CATEGORY_MAP.get(r.get("category", ""), {})
             cat_icon = cat_info.get("icon", "📝")
+            gr_tag = f" [{r['grade']}]" if r.get("grade") and r.get("grade") != "Ko'rsatilmagan" else ""
             builder.button(
-                text=f"{r['subject_icon']} {r['subject_name']} {cat_icon} {r['correct_answers']}/{r['total_questions']} ({pct}%)",
+                text=f"{r['subject_icon']} {r['subject_name']}{gr_tag} {cat_icon} {r['correct_answers']}/{r['total_questions']} ({pct}%)",
                 callback_data=f"view_result:{r['id']}"
             )
     else:
@@ -362,14 +413,14 @@ async def _render_my_results(user_id: int):
 async def show_my_results_msg(message: Message, state: FSMContext):
     """Mening natijalarim bo'limi."""
     await state.clear()
-    text, markup = await _render_my_results(message.from_user.id)
+    text, markup = await _render_my_results(message.from_user.id, state=state)
     await message.answer(text, reply_markup=markup, parse_mode="HTML")
 
 
 @router.callback_query(F.data.startswith("my_results:"))
-async def show_my_results_cb(call: CallbackQuery):
+async def show_my_results_cb(call: CallbackQuery, state: FSMContext):
     """Inline orqali Mening natijalarim bo'limini ochish."""
-    text, markup = await _render_my_results(call.from_user.id)
+    text, markup = await _render_my_results(call.from_user.id, state=state)
     try:
         await call.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
     except Exception:

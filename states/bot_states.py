@@ -47,9 +47,13 @@ class AdminDeleteBookStates(StatesGroup):
 
 
 class AdminAddQuestionStates(StatesGroup):
+    waiting_for_grade = State()
     waiting_for_subject = State()
     waiting_for_category = State()
+    waiting_for_chapter = State()
     waiting_for_topic = State()
+    waiting_for_difficulty = State()
+    waiting_for_source = State()
     waiting_for_question_text = State()
     waiting_for_option_a = State()
     waiting_for_option_b = State()
@@ -60,6 +64,10 @@ class AdminAddQuestionStates(StatesGroup):
 
 
 class AdminEditQuestionStates(StatesGroup):
+    waiting_for_new_grade = State()
+    waiting_for_new_chapter = State()
+    waiting_for_new_difficulty = State()
+    waiting_for_new_source = State()
     waiting_for_new_text = State()
     waiting_for_new_option_a = State()
     waiting_for_new_option_b = State()
@@ -69,6 +77,28 @@ class AdminEditQuestionStates(StatesGroup):
     waiting_for_new_explanation = State()
     waiting_for_new_category = State()
     waiting_for_new_topic = State()
+
+
+class AdminManageClassStates(StatesGroup):
+    waiting_for_new_class_name = State()
+    waiting_for_rename_class = State()
+
+
+class AdminAddSubjectStates(StatesGroup):
+    waiting_for_subject_name = State()
+    waiting_for_subject_icon = State()
+
+
+class AdminManageUnitStates(StatesGroup):
+    waiting_for_chapter_name = State()
+    waiting_for_topic_name = State()
+    waiting_for_rename_unit = State()
+
+
+class AdminBulkImportStates(StatesGroup):
+    waiting_for_file = State()
+    waiting_for_bulk_text_meta = State()
+    waiting_for_bulk_text = State()
 
 
 class AdminAddFactStates(StatesGroup):

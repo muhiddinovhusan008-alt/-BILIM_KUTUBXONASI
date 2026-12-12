@@ -6,7 +6,7 @@ from typing import List, Dict, Any, Optional
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config import WEBHOOK_URL
-from utils.constants import CERT_SUBJECTS, TEST_CATEGORIES, UZBEKISTAN_REGIONS
+from utils.constants import CERT_SUBJECTS, TEST_CATEGORIES, GRADE_TEST_TYPES, DIFFICULTY_LEVELS, UZBEKISTAN_REGIONS
 
 
 def get_subjects_keyboard(action_prefix: str = "sub_lib") -> InlineKeyboardMarkup:
@@ -137,14 +137,58 @@ def get_cert_subjects_keyboard(action_prefix: str = "cert_sub") -> InlineKeyboar
     return builder.as_markup()
 
 
-def get_subject_sections_keyboard(subject_id: int, counts: Optional[Dict[str, int]] = None) -> InlineKeyboardMarkup:
-    """Har bir fan ichidagi 6 ta test bo'limi."""
+def get_test_classes_keyboard(
+    classes: List[Dict[str, Any]],
+    action_prefix: str = "pick_test_grade",
+    include_general: bool = False
+) -> InlineKeyboardMarkup:
+    """Sinf tanlash klaviaturasi (bazadagi faol sinflar asosida)."""
+    builder = InlineKeyboardBuilder()
+    for cls in classes:
+        builder.button(text=f"🎓 {cls['name']}", callback_data=f"{action_prefix}:{cls['id']}")
+    builder.adjust(2)
+    if include_general:
+        builder.row(InlineKeyboardButton(text="🏅 Umumiy (Milliy sertifikat)", callback_data=f"{action_prefix}:0"))
+    if action_prefix.startswith("adm_"):
+        builder.row(InlineKeyboardButton(text="❌ Bekor qilish", callback_data="admin:cancel"))
+    else:
+        builder.row(InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="back_to_main"))
+    return builder.as_markup()
+
+
+def get_grade_subjects_keyboard(
+    grade: str,
+    subjects_with_counts: List[Dict[str, Any]],
+    action_prefix: str = "cert_sub"
+) -> InlineKeyboardMarkup:
+    """Tanlangan sinfga mos fanlar va mavjud savollar soni."""
+    builder = InlineKeyboardBuilder()
+    for sub in subjects_with_counts:
+        cnt = sub.get("questions_count", 0)
+        badge = f" ({cnt})" if cnt > 0 else " (0)"
+        builder.button(
+            text=f"{sub.get('icon', '📘')} {sub['name']}{badge}",
+            callback_data=f"{action_prefix}:{sub['id']}"
+        )
+    builder.adjust(2)
+    builder.row(InlineKeyboardButton(text="🔄 Sinfni o‘zgartirish", callback_data="change_test_grade"))
+    builder.row(InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="back_to_main"))
+    return builder.as_markup()
+
+
+def get_subject_sections_keyboard(
+    subject_id: int,
+    counts: Optional[Dict[str, int]] = None,
+    grade: Optional[str] = None
+) -> InlineKeyboardMarkup:
+    """Har bir sinf va fan ichidagi test bo'limlari."""
     builder = InlineKeyboardBuilder()
     counts = counts or {}
+    cats = GRADE_TEST_TYPES if grade else TEST_CATEGORIES
 
-    for cat in TEST_CATEGORIES:
+    for cat in cats:
         cnt = counts.get(cat["key"], 0)
-        badge = f" ({cnt})" if cnt > 0 else ""
+        badge = f" ({cnt})" if cnt > 0 else " (0)"
         builder.button(
             text=f"{cat['icon']} {cat['title']}{badge}",
             callback_data=f"cert_cat:{subject_id}:{cat['key']}"
@@ -152,8 +196,31 @@ def get_subject_sections_keyboard(subject_id: int, counts: Optional[Dict[str, in
 
     builder.button(text="✅ Ishlangan testlar", callback_data=f"cert_completed:{subject_id}")
     builder.adjust(1)
+    if grade:
+        builder.row(
+            InlineKeyboardButton(text="🔄 Sinfni o‘zgartirish", callback_data="change_test_grade"),
+            InlineKeyboardButton(text="⬅️ Fanlar", callback_data="back_to_cert_subjects"),
+        )
+        builder.row(InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="back_to_main"))
+    else:
+        builder.row(
+            InlineKeyboardButton(text="⬅️ Fanlar", callback_data="back_to_cert_subjects"),
+            InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="back_to_main"),
+        )
+    return builder.as_markup()
+
+
+def get_chapters_keyboard(subject_id: int, chapters: List[Dict[str, Any]]) -> InlineKeyboardMarkup:
+    """Boblar bo'yicha testlar ichidagi boblar ro'yxati."""
+    builder = InlineKeyboardBuilder()
+    for idx, ch in enumerate(chapters):
+        builder.button(
+            text=f"🗂 {ch['chapter']} ({ch['cnt']} savol)",
+            callback_data=f"cert_chapter:{subject_id}:{idx}"
+        )
+    builder.adjust(1)
     builder.row(
-        InlineKeyboardButton(text="⬅️ Fanlar", callback_data="back_to_cert_subjects"),
+        InlineKeyboardButton(text="⬅️ Bo'limlar", callback_data=f"cert_sub:{subject_id}"),
         InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="back_to_main"),
     )
     return builder.as_markup()
@@ -179,8 +246,13 @@ def get_topics_keyboard(subject_id: int, category: str, topics: List[Dict[str, A
     return builder.as_markup()
 
 
-def get_quiz_count_keyboard(subject_id: int, category: str = "umumiy", total_avail: int = 30) -> InlineKeyboardMarkup:
-    """Test savollari sonini tanlash."""
+def get_quiz_count_keyboard(
+    subject_id: int,
+    category: str = "umumiy",
+    total_avail: int = 30,
+    shuffle: bool = True
+) -> InlineKeyboardMarkup:
+    """Test savollari sonini va aralashtirish rejimini tanlash (faqat mavjud savollar doirasida)."""
     builder = InlineKeyboardBuilder()
     if category == "umumiy":
         builder.button(text="🔹 10 ta savol", callback_data=f"start_quiz:{subject_id}:10")
@@ -189,12 +261,26 @@ def get_quiz_count_keyboard(subject_id: int, category: str = "umumiy", total_ava
         builder.adjust(1)
         builder.row(InlineKeyboardButton(text="🔙 Fanlar ro'yxatiga qaytish", callback_data="back_to_subjects_quiz"))
     else:
+        shuffle_txt = "🔀 Savollarni aralashtirish: ✅ Yoqilgan" if shuffle else "🔀 Savollarni aralashtirish: ❌ Tartib bo‘yicha"
+        builder.button(text=shuffle_txt, callback_data=f"toggle_shuffle:{subject_id}:{category}")
+
+        shown_counts = []
         for cnt in [5, 10, 20, 30]:
-            if total_avail >= cnt or cnt == 5:
-                label = f"▶️ {min(cnt, total_avail)} ta savol bilan boshlash" if cnt > total_avail else f"▶️ {cnt} ta savol"
-                builder.button(text=label, callback_data=f"cert_run:{subject_id}:{category}:{cnt}")
-        if total_avail > 0 and total_avail not in (5, 10, 20, 30):
-            builder.button(text=f"🔥 Barchasi ({total_avail} ta savol)", callback_data=f"cert_run:{subject_id}:{category}:{total_avail}")
+            if total_avail >= cnt:
+                shown_counts.append(cnt)
+                builder.button(text=f"▶️ {cnt} ta savol bilan boshlash", callback_data=f"cert_run:{subject_id}:{category}:{cnt}")
+
+        if total_avail > 0 and total_avail not in shown_counts:
+            builder.button(
+                text=f"🔥 Barcha mavjud ({total_avail} ta savol)",
+                callback_data=f"cert_run:{subject_id}:{category}:{total_avail}"
+            )
+        elif total_avail > 30:
+            builder.button(
+                text=f"🔥 Barchasi ({min(total_avail, 50)} ta savol)",
+                callback_data=f"cert_run:{subject_id}:{category}:{min(total_avail, 50)}"
+            )
+
         builder.adjust(1)
         builder.row(
             InlineKeyboardButton(text="⬅️ Bo'limlarga qaytish", callback_data=f"cert_sub:{subject_id}"),
@@ -304,11 +390,16 @@ def get_profile_keyboard() -> InlineKeyboardMarkup:
 
 
 def get_admin_main_keyboard() -> InlineKeyboardMarkup:
-    """Admin maxsus boshqaruv paneli menyusi (Testlar va Kitoblar boshqaruvi)."""
+    """Admin maxsus boshqaruv paneli menyusi (Sinflar, Fanlar, Testlar, CSV/Excel va Kitoblar)."""
     builder = InlineKeyboardBuilder()
     builder.button(text="📝 Test qo‘shish", callback_data="admin:add_question")
     builder.button(text="✏️ Testni tahrirlash", callback_data="admin:edit_q_menu")
     builder.button(text="🗑 Testni o‘chirish", callback_data="admin:del_question")
+    builder.button(text="📥 CSV / Excel import", callback_data="admin:bulk_import")
+    builder.button(text="🏫 Sinflarni boshqarish", callback_data="admin:classes_menu")
+    builder.button(text="➕ Fan qo‘shish", callback_data="admin:add_subject")
+    builder.button(text="🗂 Mavzu va boblar", callback_data="admin:units_menu")
+    builder.button(text="📋 Sinflar bo‘yicha testlar", callback_data="admin:grade_stats")
     builder.button(text="📚 Kitob qo‘shish", callback_data="admin:add_book")
     builder.button(text="✏️ Kitobni tahrirlash", callback_data="admin:edit_book_menu")
     builder.button(text="🗑 Kitobni o‘chirish", callback_data="admin:del_book_menu")
@@ -327,6 +418,16 @@ def get_admin_question_categories_keyboard(action_prefix: str = "adm_q_cat") -> 
     for cat in TEST_CATEGORIES:
         builder.button(text=f"{cat['icon']} {cat['title']}", callback_data=f"{action_prefix}:{cat['key']}")
     builder.adjust(1)
+    builder.row(InlineKeyboardButton(text="❌ Bekor qilish", callback_data="admin:cancel"))
+    return builder.as_markup()
+
+
+def get_admin_difficulty_keyboard(action_prefix: str = "adm_q_diff") -> InlineKeyboardMarkup:
+    """Savol qiyinlik darajasini tanlash."""
+    builder = InlineKeyboardBuilder()
+    for d in DIFFICULTY_LEVELS:
+        builder.button(text=f"{d['icon']} {d['title']}", callback_data=f"{action_prefix}:{d['key']}")
+    builder.adjust(3)
     builder.row(InlineKeyboardButton(text="❌ Bekor qilish", callback_data="admin:cancel"))
     return builder.as_markup()
 
@@ -360,15 +461,19 @@ def get_admin_questions_list_keyboard(
 def get_admin_edit_question_fields_keyboard(question_id: int) -> InlineKeyboardMarkup:
     """Test savolining qaysi maydonini tahrirlashni tanlash."""
     builder = InlineKeyboardBuilder()
-    builder.button(text="❓ Savol matni", callback_data=f"adm_eq_field:{question_id}:text")
-    builder.button(text="📂 Bo‘lim (kategoriya)", callback_data=f"adm_eq_field:{question_id}:category")
+    builder.button(text="🎓 Sinf", callback_data=f"adm_eq_field:{question_id}:grade")
+    builder.button(text="📂 Bo‘lim", callback_data=f"adm_eq_field:{question_id}:category")
+    builder.button(text="🗂 Bob", callback_data=f"adm_eq_field:{question_id}:chapter")
     builder.button(text="📌 Mavzu", callback_data=f"adm_eq_field:{question_id}:topic")
+    builder.button(text="⚡ Qiyinlik", callback_data=f"adm_eq_field:{question_id}:difficulty")
+    builder.button(text="📖 Manba", callback_data=f"adm_eq_field:{question_id}:source")
+    builder.button(text="❓ Savol matni", callback_data=f"adm_eq_field:{question_id}:text")
     builder.button(text="🎯 To‘g‘ri javob", callback_data=f"adm_eq_field:{question_id}:correct")
     builder.button(text="🅰️ A varianti", callback_data=f"adm_eq_field:{question_id}:a")
     builder.button(text="🅱️ B varianti", callback_data=f"adm_eq_field:{question_id}:b")
     builder.button(text="🅲 C varianti", callback_data=f"adm_eq_field:{question_id}:c")
     builder.button(text="🅳 D varianti", callback_data=f"adm_eq_field:{question_id}:d")
-    builder.button(text="📖 Yechim / tushuntirish", callback_data=f"adm_eq_field:{question_id}:explanation")
+    builder.button(text="💡 Batafsil izoh", callback_data=f"adm_eq_field:{question_id}:explanation")
     builder.adjust(2)
     builder.row(InlineKeyboardButton(text="🔙 Savollar ro'yxatiga", callback_data="admin:edit_q_menu"))
     builder.row(InlineKeyboardButton(text="🔙 Admin panelga", callback_data="admin:menu"))

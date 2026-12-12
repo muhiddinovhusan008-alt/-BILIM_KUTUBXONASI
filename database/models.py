@@ -3,8 +3,10 @@ Ma'lumotlar bazasi so'rovlari va modellari (CRUD operatsiyalari).
 """
 
 import json
+import re
 from datetime import datetime, timedelta
 from typing import List, Optional, Dict, Any
+from utils.constants import compute_question_hash
 from .db import get_db
 
 
@@ -119,15 +121,220 @@ async def get_subject_by_id(subject_id: int) -> Optional[Dict[str, Any]]:
         return dict(row) if row else None
 
 
-async def add_subject(name: str, code: str, icon: str = "📖") -> int:
-    """Yangi fan qo'shish."""
+async def add_subject(name: str, code: Optional[str] = None, icon: str = "📖") -> int:
+    """Yangi fan qo'shish (agar code berilmasa avtomatik hosil qilinadi)."""
+    if not code:
+        slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "sub"
+        code = f"{slug}_{int(datetime.now().timestamp())}"
     async with get_db() as db:
         cursor = await db.execute(
-            "INSERT INTO subjects (name, code, icon) VALUES (?, ?, ?)",
-            (name, code, icon)
+            "INSERT INTO subjects (name, code, icon, is_active) VALUES (?, ?, ?, 1)",
+            (name.strip(), code, icon)
         )
         await db.commit()
         return cursor.lastrowid
+
+
+# ==================== SINFLAR VA MAVZU/BOBLAR BOSHQARUVI ====================
+
+async def get_school_classes(only_active: bool = True) -> List[Dict[str, Any]]:
+    """Mavjud sinflar ro'yxatini olish."""
+    async with get_db() as db:
+        query = "SELECT * FROM school_classes"
+        if only_active:
+            query += " WHERE is_active = 1"
+        query += " ORDER BY sort_order ASC, id ASC"
+        cursor = await db.execute(query)
+        rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+
+async def get_school_class_by_id(class_id: int) -> Optional[Dict[str, Any]]:
+    async with get_db() as db:
+        cur = await db.execute("SELECT * FROM school_classes WHERE id = ?", (class_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def add_school_class(name: str, sort_order: Optional[int] = None) -> int:
+    """Yangi sinf qo'shish."""
+    clean = name.strip()
+    if sort_order is None:
+        m = re.search(r"\d+", clean)
+        sort_order = int(m.group(0)) if m else 99
+    async with get_db() as db:
+        cursor = await db.execute(
+            "INSERT OR IGNORE INTO school_classes (name, sort_order, is_active) VALUES (?, ?, 1)",
+            (clean, sort_order)
+        )
+        await db.commit()
+        if cursor.lastrowid:
+            return cursor.lastrowid
+        cur = await db.execute("SELECT id FROM school_classes WHERE name = ?", (clean,))
+        r = await cur.fetchone()
+        if r:
+            await db.execute("UPDATE school_classes SET is_active = 1 WHERE id = ?", (r["id"],))
+            await db.commit()
+            return r["id"]
+        return 0
+
+
+async def rename_school_class(class_id: int, new_name: str) -> bool:
+    """Sinf nomini tahrirlash (barcha savollar va foydalanuvchilarda ham yangilanadi)."""
+    clean_new = new_name.strip()
+    async with get_db() as db:
+        cur = await db.execute("SELECT name FROM school_classes WHERE id = ?", (class_id,))
+        row = await cur.fetchone()
+        if not row:
+            return False
+        old_name = row["name"]
+        await db.execute("UPDATE school_classes SET name = ? WHERE id = ?", (clean_new, class_id))
+        await db.execute("UPDATE curriculum_units SET grade = ? WHERE grade = ?", (clean_new, old_name))
+        await db.execute("UPDATE users SET grade = ? WHERE grade = ?", (clean_new, old_name))
+        await db.execute("UPDATE test_results SET grade = ? WHERE grade = ?", (clean_new, old_name))
+        # Savollarda grade va question_hash ni yangilash
+        q_cur = await db.execute("SELECT id, subject_id, question_text FROM questions WHERE grade = ?", (old_name,))
+        for q in await q_cur.fetchall():
+            qh = compute_question_hash(q["subject_id"], clean_new, q["question_text"])
+            await db.execute("UPDATE OR IGNORE questions SET grade = ?, question_hash = ? WHERE id = ?", (clean_new, qh, q["id"]))
+        await db.commit()
+        return True
+
+
+async def toggle_school_class_active(class_id: int) -> Optional[int]:
+    """Sinfni faollashtirish yoki o'chirish."""
+    async with get_db() as db:
+        cur = await db.execute("SELECT is_active FROM school_classes WHERE id = ?", (class_id,))
+        row = await cur.fetchone()
+        if not row:
+            return None
+        new_val = 0 if row["is_active"] else 1
+        await db.execute("UPDATE school_classes SET is_active = ? WHERE id = ?", (new_val, class_id))
+        await db.commit()
+        return new_val
+
+
+async def get_question_counts_by_grade() -> List[Dict[str, Any]]:
+    """Har bir sinf bo'yicha testlar soni statistikasi."""
+    async with get_db() as db:
+        cur = await db.execute(
+            """SELECT sc.id, sc.name as grade, sc.is_active,
+                      COUNT(q.id) as questions_count
+               FROM school_classes sc
+               LEFT JOIN questions q ON q.grade = sc.name
+               GROUP BY sc.id
+               ORDER BY sc.sort_order ASC, sc.id ASC"""
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        # Umumiy (sinfsiz) savollar sonini ham tekshirish
+        u_cur = await db.execute("SELECT COUNT(*) as cnt FROM questions WHERE grade = 'Umumiy' OR grade IS NULL OR grade = ''")
+        u_cnt = (await u_cur.fetchone())["cnt"]
+        if u_cnt:
+            rows.append({"id": 0, "grade": "Umumiy (Milliy sertifikat)", "is_active": 1, "questions_count": u_cnt})
+        return rows
+
+
+async def get_grade_subject_breakdown(grade: str) -> List[Dict[str, Any]]:
+    """Tanlangan sinf ichida har bir fan bo'yicha savollar soni."""
+    async with get_db() as db:
+        cur = await db.execute(
+            """SELECT s.id, s.name, s.icon,
+                      COUNT(q.id) as questions_count
+               FROM subjects s
+               LEFT JOIN questions q ON q.subject_id = s.id AND q.grade = ?
+               WHERE s.is_active = 1
+               GROUP BY s.id
+               ORDER BY s.id ASC""",
+            (grade,)
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+
+async def get_chapters_by_grade_subject(subject_id: int, grade: str) -> List[Dict[str, Any]]:
+    """Tanlangan sinf va fan ichidagi boblar ro'yxati."""
+    async with get_db() as db:
+        cur = await db.execute(
+            """SELECT chapter, COUNT(*) as cnt
+               FROM questions
+               WHERE subject_id = ? AND grade = ? AND chapter IS NOT NULL AND chapter != ''
+               GROUP BY chapter
+               ORDER BY chapter ASC""",
+            (subject_id, grade)
+        )
+        from_q = {r["chapter"]: r["cnt"] for r in await cur.fetchall()}
+
+        u_cur = await db.execute(
+            "SELECT DISTINCT chapter FROM curriculum_units WHERE subject_id = ? AND grade = ? ORDER BY chapter ASC",
+            (subject_id, grade)
+        )
+        for r in await u_cur.fetchall():
+            from_q.setdefault(r["chapter"], 0)
+
+        return [{"chapter": k, "cnt": v} for k, v in from_q.items()]
+
+
+async def get_topics_by_grade_subject(
+    subject_id: int,
+    grade: str,
+    chapter: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Tanlangan sinf va fan ichidagi mavzular ro'yxati."""
+    async with get_db() as db:
+        query = """SELECT topic, COUNT(*) as cnt
+                   FROM questions
+                   WHERE subject_id = ? AND grade = ? AND topic IS NOT NULL AND topic != ''"""
+        params: List[Any] = [subject_id, grade]
+        if chapter:
+            query += " AND chapter = ?"
+            params.append(chapter)
+        query += " GROUP BY topic ORDER BY cnt DESC, topic ASC"
+        cur = await db.execute(query, tuple(params))
+        from_q = {r["topic"]: r["cnt"] for r in await cur.fetchall()}
+
+        if not chapter:
+            u_cur = await db.execute(
+                "SELECT DISTINCT topic FROM curriculum_units WHERE subject_id = ? AND grade = ? ORDER BY topic ASC",
+                (subject_id, grade)
+            )
+            for r in await u_cur.fetchall():
+                from_q.setdefault(r["topic"], 0)
+
+        return [{"topic": k, "cnt": v} for k, v in from_q.items()]
+
+
+async def add_curriculum_unit(grade: str, subject_id: int, chapter: str, topic: str) -> bool:
+    """Admin uchun yangi bob va mavzu qo'shish."""
+    async with get_db() as db:
+        await db.execute(
+            """INSERT OR IGNORE INTO curriculum_units (grade, subject_id, chapter, topic)
+               VALUES (?, ?, ?, ?)""",
+            (grade.strip(), subject_id, chapter.strip(), topic.strip())
+        )
+        await db.commit()
+        return True
+
+
+async def rename_curriculum_unit(
+    grade: str,
+    subject_id: int,
+    old_name: str,
+    new_name: str,
+    unit_type: str = "topic"
+) -> int:
+    """Mavzu yoki bob nomini tahrirlash (katalog va savollarda)."""
+    col = "chapter" if unit_type == "chapter" else "topic"
+    clean_new = new_name.strip()
+    async with get_db() as db:
+        cur = await db.execute(
+            f"UPDATE questions SET {col} = ? WHERE grade = ? AND subject_id = ? AND {col} = ?",
+            (clean_new, grade, subject_id, old_name)
+        )
+        await db.execute(
+            f"UPDATE OR IGNORE curriculum_units SET {col} = ? WHERE grade = ? AND subject_id = ? AND {col} = ?",
+            (clean_new, grade, subject_id, old_name)
+        )
+        await db.commit()
+        return cur.rowcount
 
 
 # ==================== KITOBLAR VA DARSLIKLAR ====================
@@ -335,24 +542,109 @@ async def add_question(
     explanation: str = "",
     category: str = "namunaviy",
     topic: str = "Umumiy",
-    difficulty: str = "medium",
-    points: int = 2
+    difficulty: str = "o'rta",
+    points: int = 2,
+    grade: str = "Umumiy",
+    chapter: str = "Umumiy bob",
+    source: str = "Milliy sertifikat bazasi"
 ) -> int:
-    """Yangi test savoli qo'shish."""
+    """Yangi test savoli qo'shish (takrorlanuvchi savollarni rad etadi, dublikatda 0 qaytaradi)."""
+    q_hash = compute_question_hash(subject_id, grade, question_text)
     async with get_db() as db:
+        chk = await db.execute("SELECT id FROM questions WHERE question_hash = ?", (q_hash,))
+        if await chk.fetchone():
+            return 0
+
+        await db.execute(
+            """INSERT OR IGNORE INTO curriculum_units (grade, subject_id, chapter, topic)
+               VALUES (?, ?, ?, ?)""",
+            (grade, subject_id, chapter, topic)
+        )
         cursor = await db.execute(
             """INSERT INTO questions 
-               (subject_id, category, topic, difficulty, points, question_text,
-                option_a, option_b, option_c, option_d, correct_option, explanation)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (subject_id, grade, category, chapter, topic, difficulty, source, points,
+                question_text, option_a, option_b, option_c, option_d, correct_option, explanation, question_hash)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                subject_id, category, topic, difficulty, points,
-                question_text, option_a, option_b, option_c, option_d,
-                correct_option.upper(), explanation
+                subject_id, grade, category, chapter, topic, difficulty, source, points,
+                question_text.strip(), option_a.strip(), option_b.strip(),
+                option_c.strip(), option_d.strip(), correct_option.upper().strip(),
+                explanation.strip(), q_hash
             )
         )
         await db.commit()
         return cursor.lastrowid
+
+
+async def bulk_import_questions(rows_list: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Ommaviy savol import qilish (CSV/Excel/Matn).
+    Har bir dict: {subject_id, grade, category, chapter, topic, question_text,
+                   option_a, option_b, option_c, option_d, correct_option, difficulty, source, explanation}
+    """
+    added = 0
+    duplicates = 0
+    errors = 0
+    error_details: List[str] = []
+
+    async with get_db() as db:
+        for idx, item in enumerate(rows_list, start=1):
+            try:
+                sub_id = int(item["subject_id"])
+                grade = str(item.get("grade") or "Umumiy").strip()
+                category = str(item.get("category") or "namunaviy").strip().lower()
+                chapter = str(item.get("chapter") or "Umumiy bob").strip()
+                topic = str(item.get("topic") or "Umumiy").strip()
+                diff = str(item.get("difficulty") or "o'rta").strip().lower()
+                source = str(item.get("source") or "Ommaviy import").strip()
+                q_text = str(item.get("question_text") or "").strip()
+                op_a = str(item.get("option_a") or "").strip()
+                op_b = str(item.get("option_b") or "").strip()
+                op_c = str(item.get("option_c") or "").strip()
+                op_d = str(item.get("option_d") or "").strip()
+                corr = str(item.get("correct_option") or "").strip().upper()
+                expl = str(item.get("explanation") or "").strip()
+                pts = int(item.get("points") or (3 if diff in ("qiyin", "hard") else 2))
+
+                if not q_text or not op_a or not op_b or not op_c or not op_d or corr not in ("A", "B", "C", "D"):
+                    errors += 1
+                    if len(error_details) < 5:
+                        error_details.append(f"{idx}-qator: majburiy maydonlar to'liq emas yoki javob A/B/C/D emas")
+                    continue
+
+                q_hash = compute_question_hash(sub_id, grade, q_text)
+                chk = await db.execute("SELECT id FROM questions WHERE question_hash = ?", (q_hash,))
+                if await chk.fetchone():
+                    duplicates += 1
+                    continue
+
+                await db.execute(
+                    """INSERT OR IGNORE INTO curriculum_units (grade, subject_id, chapter, topic)
+                       VALUES (?, ?, ?, ?)""",
+                    (grade, sub_id, chapter, topic)
+                )
+                await db.execute(
+                    """INSERT INTO questions
+                       (subject_id, grade, category, chapter, topic, difficulty, source, points,
+                        question_text, option_a, option_b, option_c, option_d, correct_option, explanation, question_hash)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (sub_id, grade, category, chapter, topic, diff, source, pts,
+                     q_text, op_a, op_b, op_c, op_d, corr, expl, q_hash)
+                )
+                added += 1
+            except Exception as exc:
+                errors += 1
+                if len(error_details) < 5:
+                    error_details.append(f"{idx}-qator: {exc}")
+
+        await db.commit()
+
+    return {
+        "added": added,
+        "duplicates": duplicates,
+        "errors": errors,
+        "error_details": error_details,
+    }
 
 
 async def get_question_by_id(question_id: int) -> Optional[Dict[str, Any]]:
@@ -380,6 +672,10 @@ async def update_question(
     explanation: Optional[str] = None,
     category: Optional[str] = None,
     topic: Optional[str] = None,
+    grade: Optional[str] = None,
+    chapter: Optional[str] = None,
+    difficulty: Optional[str] = None,
+    source: Optional[str] = None,
 ) -> bool:
     """Mavjud test savolini tahrirlash."""
     fields = []
@@ -394,6 +690,10 @@ async def update_question(
         "explanation": explanation,
         "category": category,
         "topic": topic,
+        "grade": grade,
+        "chapter": chapter,
+        "difficulty": difficulty,
+        "source": source,
     }
     for col, val in mapping.items():
         if val is not None:
@@ -401,8 +701,18 @@ async def update_question(
             values.append(val)
     if not fields:
         return False
-    values.append(question_id)
+
     async with get_db() as db:
+        if question_text is not None or grade is not None:
+            cur = await db.execute("SELECT subject_id, grade, question_text FROM questions WHERE id = ?", (question_id,))
+            existing = await cur.fetchone()
+            if existing:
+                new_q_text = question_text if question_text is not None else existing["question_text"]
+                new_grade = grade if grade is not None else existing["grade"]
+                fields.append("question_hash = ?")
+                values.append(compute_question_hash(existing["subject_id"], new_grade, new_q_text))
+
+        values.append(question_id)
         cursor = await db.execute(f"UPDATE questions SET {', '.join(fields)} WHERE id = ?", tuple(values))
         await db.commit()
         return cursor.rowcount > 0
@@ -411,6 +721,7 @@ async def update_question(
 async def get_questions_paginated(
     subject_id: Optional[int] = None,
     category: Optional[str] = None,
+    grade: Optional[str] = None,
     limit: int = 8,
     offset: int = 0
 ) -> List[Dict[str, Any]]:
@@ -427,6 +738,9 @@ async def get_questions_paginated(
         if category:
             conds.append("q.category = ?")
             params.append(category)
+        if grade:
+            conds.append("q.grade = ?")
+            params.append(grade)
         if conds:
             query += " WHERE " + " AND ".join(conds)
         query += " ORDER BY q.id DESC LIMIT ? OFFSET ?"
@@ -440,56 +754,107 @@ async def get_questions_filtered(
     subject_id: int,
     category: Optional[str] = None,
     topic: Optional[str] = None,
-    limit: int = 10
+    limit: int = 10,
+    grade: Optional[str] = None,
+    chapter: Optional[str] = None,
+    shuffle: bool = True
 ) -> List[Dict[str, Any]]:
-    """Fan, kategoriya va mavzu bo'yicha test savollarini olish."""
+    """Sinf, fan, test turi, bob va mavzu bo'yicha savollarni qat'iy filtrlab olish."""
     async with get_db() as db:
         query = "SELECT * FROM questions WHERE subject_id = ?"
         params: List[Any] = [subject_id]
-        if category:
-            query += " AND category = ?"
-            params.append(category)
+
+        if grade:
+            query += " AND grade = ?"
+            params.append(grade)
+
+        if category and category != "aralash":
+            if category == "murakkab":
+                query += " AND (category = 'murakkab' OR LOWER(difficulty) IN ('qiyin', 'hard'))"
+            elif category in ("boblar", "mavzulashtirilgan"):
+                # Agar bob/mavzu aniq tanlanmagan bo'lsa, shu sinf-fan ichidagi barchasidan oladi
+                if not chapter and not topic:
+                    query += " AND category = ?"
+                    params.append(category)
+            else:
+                query += " AND category = ?"
+                params.append(category)
+
+        if chapter:
+            query += " AND chapter = ?"
+            params.append(chapter)
         if topic:
             query += " AND topic = ?"
             params.append(topic)
-        query += " ORDER BY RANDOM() LIMIT ?"
+
+        order_clause = "ORDER BY RANDOM()" if shuffle else "ORDER BY id ASC"
+        query += f" {order_clause} LIMIT ?"
         params.append(limit)
         cursor = await db.execute(query, tuple(params))
         rows = await cursor.fetchall()
-        result = [dict(r) for r in rows]
-
-        # Agar aynan shu kategoriyada savollar kam bo'lsa, fandan qo'shimcha savollar qo'shilmasligi uchun
-        # faqat tanlangan bo'lim savollarini qaytaramiz
-        return result
+        return [dict(r) for r in rows]
 
 
-async def get_topics_by_subject_and_category(subject_id: int, category: str = "mavzulashtirilgan") -> List[Dict[str, Any]]:
-    """Tanlangan fan va kategoriya ichidagi mavzular ro'yxati."""
+async def get_topics_by_subject_and_category(
+    subject_id: int,
+    category: str = "mavzulashtirilgan",
+    grade: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Tanlangan fan (va ixtiyoriy sinf) ichidagi mavzular ro'yxati."""
     async with get_db() as db:
-        cursor = await db.execute(
-            """SELECT topic, COUNT(*) as cnt
-               FROM questions
-               WHERE subject_id = ? AND category = ?
-               GROUP BY topic
-               ORDER BY cnt DESC, topic ASC""",
-            (subject_id, category)
-        )
+        query = "SELECT topic, COUNT(*) as cnt FROM questions WHERE subject_id = ?"
+        params: List[Any] = [subject_id]
+        if grade:
+            query += " AND grade = ?"
+            params.append(grade)
+        elif category:
+            query += " AND category = ?"
+            params.append(category)
+        query += " GROUP BY topic ORDER BY cnt DESC, topic ASC"
+        cursor = await db.execute(query, tuple(params))
         rows = await cursor.fetchall()
         return [dict(row) for row in rows]
 
 
-async def get_question_count_by_category(subject_id: int) -> Dict[str, int]:
-    """Fan bo'yicha har bir test bo'limidagi savollar soni."""
+async def get_question_count_by_category(subject_id: int, grade: Optional[str] = None) -> Dict[str, int]:
+    """Fan (va ixtiyoriy sinf) bo'yicha har bir test bo'limidagi haqiqiy savollar soni."""
     async with get_db() as db:
+        base_cond = "WHERE subject_id = ?"
+        params: List[Any] = [subject_id]
+        if grade:
+            base_cond += " AND grade = ?"
+            params.append(grade)
+
         cursor = await db.execute(
-            """SELECT category, COUNT(*) as cnt
-               FROM questions
-               WHERE subject_id = ?
-               GROUP BY category""",
-            (subject_id,)
+            f"SELECT category, COUNT(*) as cnt FROM questions {base_cond} GROUP BY category",
+            tuple(params)
         )
-        rows = await cursor.fetchall()
-        return {row["category"]: row["cnt"] for row in rows}
+        counts = {row["category"]: row["cnt"] for row in await cursor.fetchall()}
+
+        # Sinf kesimidagi qo'shimcha agregatsiyalar (Aralash, Boblar, Mavzular, Murakkab)
+        tot_cur = await db.execute(f"SELECT COUNT(*) as cnt FROM questions {base_cond}", tuple(params))
+        total_cnt = (await tot_cur.fetchone())["cnt"]
+        counts["__total__"] = total_cnt
+        counts["aralash"] = total_cnt
+        if grade:
+            hard_cur = await db.execute(
+                f"SELECT COUNT(*) as cnt FROM questions {base_cond} AND (category = 'murakkab' OR LOWER(difficulty) IN ('qiyin', 'hard'))",
+                tuple(params)
+            )
+            counts["murakkab"] = (await hard_cur.fetchone())["cnt"]
+
+            chap_cur = await db.execute(
+                f"SELECT COUNT(*) as cnt FROM questions {base_cond} AND chapter IS NOT NULL AND chapter != ''",
+                tuple(params)
+            )
+            counts["boblar"] = max(counts.get("boblar", 0), (await chap_cur.fetchone())["cnt"])
+
+            top_cur = await db.execute(
+                f"SELECT COUNT(*) as cnt FROM questions {base_cond} AND topic IS NOT NULL AND topic != ''",
+                tuple(params)
+            )
+            counts["mavzulashtirilgan"] = max(counts.get("mavzulashtirilgan", 0), (await top_cur.fetchone())["cnt"])
+        return counts
 
 
 async def delete_question(question_id: int) -> bool:
@@ -525,13 +890,13 @@ async def save_detailed_test_result(
     test_title: str = "",
     answers: Optional[List[Dict[str, Any]]] = None,
     points_earned: Optional[int] = None,
-    duration_seconds: int = 0
+    duration_seconds: int = 0,
+    grade: str = ""
 ) -> Dict[str, Any]:
-    """Batafsil test natijasini (har bir savol yechimlari bilan) bazaga saqlaydi."""
+    """Batafsil test natijasini (sinf, fan, bob, mavzu va har bir savol tahlillari bilan) bazaga saqlaydi."""
     total_q = max(1, total_questions)
     percent = round((correct_answers / total_q) * 100, 1)
     if points_earned is None:
-        # Har bir to'g'ri javob uchun savollarning balli yoki standart 2 ball
         if answers:
             score = sum(a.get("points", 2) for a in answers if a.get("is_correct"))
         else:
@@ -542,17 +907,45 @@ async def save_detailed_test_result(
     answers_json = json.dumps(answers or [], ensure_ascii=False)
 
     async with get_db() as db:
+        resolved_grade = grade.strip()
+        if not resolved_grade:
+            u_cur = await db.execute("SELECT grade FROM users WHERE user_id = ?", (user_id,))
+            u_row = await u_cur.fetchone()
+            resolved_grade = (u_row["grade"] if u_row else "") or ""
+
         cursor = await db.execute(
             """INSERT INTO test_results
-               (user_id, subject_id, category, test_title, total_questions, correct_answers,
+               (user_id, subject_id, grade, category, test_title, total_questions, correct_answers,
                 wrong_answers, percent, score, duration_seconds, answers_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                user_id, subject_id, category, test_title, total_questions,
+                user_id, subject_id, resolved_grade, category, test_title, total_questions,
                 correct_answers, wrong_answers, percent, score, duration_seconds, answers_json
             )
         )
         result_id = cursor.lastrowid
+
+        # Mavzular bo'yicha xatolar tahlili uchun question_attempts jadvaliga yozish
+        for ans in (answers or []):
+            qid = ans.get("question_id")
+            if not qid:
+                continue
+            await db.execute(
+                """INSERT INTO question_attempts
+                   (user_id, result_id, question_id, grade, subject_id, chapter, topic, is_correct)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    user_id,
+                    result_id,
+                    int(qid),
+                    ans.get("grade") or resolved_grade,
+                    subject_id,
+                    ans.get("chapter") or "",
+                    ans.get("topic") or "",
+                    1 if ans.get("is_correct") else 0
+                )
+            )
+
         await db.execute(
             """UPDATE users
                SET total_score = total_score + ?,
@@ -565,6 +958,7 @@ async def save_detailed_test_result(
 
     return {
         "id": result_id,
+        "grade": resolved_grade,
         "score": score,
         "percent": percent,
         "correct_answers": correct_answers,
@@ -576,9 +970,10 @@ async def save_detailed_test_result(
 async def get_user_test_results(
     user_id: int,
     subject_id: Optional[int] = None,
-    limit: int = 15
+    limit: int = 15,
+    grade: Optional[str] = None
 ) -> List[Dict[str, Any]]:
-    """Foydalanuvchining ishlangan testlari ro'yxati (fan bo'yicha yoki barchasi)."""
+    """Foydalanuvchining ishlangan testlari ro'yxati (sinf va fan bo'yicha)."""
     async with get_db() as db:
         query = """SELECT tr.*, s.name as subject_name, s.icon as subject_icon
                    FROM test_results tr
@@ -588,6 +983,9 @@ async def get_user_test_results(
         if subject_id:
             query += " AND tr.subject_id = ?"
             params.append(subject_id)
+        if grade:
+            query += " AND tr.grade = ?"
+            params.append(grade)
         query += " ORDER BY tr.id DESC LIMIT ?"
         params.append(limit)
         cursor = await db.execute(query, tuple(params))
@@ -624,38 +1022,80 @@ async def get_test_result_by_id(result_id: int, user_id: Optional[int] = None) -
         return d
 
 
-async def get_user_stats_summary(user_id: int) -> Dict[str, Any]:
-    """Foydalanuvchining barcha natijalari bo'yicha umumiy statistika."""
+async def get_user_weak_topics(
+    user_id: int,
+    grade: Optional[str] = None,
+    subject_id: Optional[int] = None,
+    limit: int = 8
+) -> List[Dict[str, Any]]:
+    """O'quvchi qaysi mavzularda ko'p xato qilayotganini aniqlaydi."""
+    async with get_db() as db:
+        query = """SELECT qa.subject_id, s.name as subject_name, s.icon as subject_icon,
+                          qa.grade, qa.topic,
+                          COUNT(*) as total_attempts,
+                          SUM(CASE WHEN qa.is_correct = 0 THEN 1 ELSE 0 END) as wrong_count
+                   FROM question_attempts qa
+                   JOIN subjects s ON qa.subject_id = s.id
+                   WHERE qa.user_id = ? AND qa.topic IS NOT NULL AND qa.topic != ''"""
+        params: List[Any] = [user_id]
+        if grade:
+            query += " AND qa.grade = ?"
+            params.append(grade)
+        if subject_id:
+            query += " AND qa.subject_id = ?"
+            params.append(subject_id)
+        query += """ GROUP BY qa.subject_id, qa.grade, qa.topic
+                     HAVING wrong_count > 0
+                     ORDER BY wrong_count DESC, (CAST(wrong_count AS REAL) / total_attempts) DESC
+                     LIMIT ?"""
+        params.append(limit)
+        cur = await db.execute(query, tuple(params))
+        rows = []
+        for r in await cur.fetchall():
+            d = dict(r)
+            d["error_rate"] = round((d["wrong_count"] / max(1, d["total_attempts"])) * 100, 1)
+            rows.append(d)
+        return rows
+
+
+async def get_user_stats_summary(user_id: int, grade: Optional[str] = None) -> Dict[str, Any]:
+    """Foydalanuvchining natijalari bo'yicha sinf va fan kesimidagi statistika."""
     async with get_db() as db:
         u_cur = await db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
         u_row = await u_cur.fetchone()
         user_data = dict(u_row) if u_row else {}
 
+        grade_cond = " AND tr.grade = ?" if grade else ""
+        agg_params: List[Any] = [user_id] + ([grade] if grade else [])
+
         agg_cur = await db.execute(
-            """SELECT COUNT(*) as tests_done,
-                      COALESCE(SUM(total_questions), 0) as total_q,
-                      COALESCE(SUM(correct_answers), 0) as total_corr,
-                      COALESCE(MAX(percent), 0) as best_percent,
-                      COALESCE(AVG(percent), 0) as avg_percent
-               FROM test_results WHERE user_id = ?""",
-            (user_id,)
+            f"""SELECT COUNT(*) as tests_done,
+                       COALESCE(SUM(total_questions), 0) as total_q,
+                       COALESCE(SUM(correct_answers), 0) as total_corr,
+                       COALESCE(MAX(percent), 0) as best_percent,
+                       COALESCE(AVG(percent), 0) as avg_percent
+                FROM test_results tr WHERE tr.user_id = ? {grade_cond}""",
+            tuple(agg_params)
         )
         agg = dict(await agg_cur.fetchone())
 
         sub_cur = await db.execute(
-            """SELECT s.id as subject_id, s.name as subject_name, s.icon as subject_icon,
-                      COUNT(tr.id) as tests_done,
-                      COALESCE(SUM(tr.score), 0) as total_score,
-                      COALESCE(MAX(tr.percent), 0) as best_percent,
-                      COALESCE(AVG(tr.percent), 0) as avg_percent
-               FROM test_results tr
-               JOIN subjects s ON tr.subject_id = s.id
-               WHERE tr.user_id = ?
-               GROUP BY s.id
-               ORDER BY total_score DESC""",
-            (user_id,)
+            f"""SELECT s.id as subject_id, s.name as subject_name, s.icon as subject_icon,
+                       COALESCE(NULLIF(tr.grade, ''), 'Umumiy') as grade,
+                       COUNT(tr.id) as tests_done,
+                       COALESCE(SUM(tr.score), 0) as total_score,
+                       COALESCE(MAX(tr.percent), 0) as best_percent,
+                       COALESCE(AVG(tr.percent), 0) as avg_percent
+                FROM test_results tr
+                JOIN subjects s ON tr.subject_id = s.id
+                WHERE tr.user_id = ? {grade_cond}
+                GROUP BY s.id, COALESCE(NULLIF(tr.grade, ''), 'Umumiy')
+                ORDER BY total_score DESC""",
+            tuple(agg_params)
         )
         by_subject = [dict(r) for r in await sub_cur.fetchall()]
+
+        weak_topics = await get_user_weak_topics(user_id, grade=grade, limit=5)
 
         return {
             "user": user_data,
@@ -665,6 +1105,7 @@ async def get_user_stats_summary(user_id: int) -> Dict[str, Any]:
             "best_percent": round(agg.get("best_percent", 0) or 0, 1),
             "avg_percent": round(agg.get("avg_percent", 0) or 0, 1),
             "by_subject": by_subject,
+            "weak_topics": weak_topics,
         }
 
 

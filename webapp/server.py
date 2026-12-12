@@ -15,8 +15,15 @@ from database import (
     get_db,
     get_or_create_user,
     get_user,
+    update_user_profile,
     update_user_region,
+    get_school_classes,
+    get_subjects,
+    get_subject_by_id,
+    get_grade_subject_breakdown,
     get_questions_filtered,
+    get_chapters_by_grade_subject,
+    get_topics_by_grade_subject,
     get_topics_by_subject_and_category,
     get_question_count_by_category,
     save_detailed_test_result,
@@ -35,6 +42,7 @@ from database import (
 from utils.constants import (
     CERT_SUBJECTS,
     CERT_SUBJECT_BY_ID,
+    GRADE_TEST_TYPES,
     TEST_CATEGORIES,
     UZBEKISTAN_REGIONS,
     get_certificate_grade,
@@ -100,18 +108,34 @@ async def serve_webapp_index(request: web.Request) -> web.Response:
 
 
 async def api_bootstrap(request: web.Request) -> web.Response:
-    """Ilova ochilganda boshlang'ich ma'lumotlarni qaytaradi."""
+    """Ilova ochilganda boshlang'ich ma'lumotlarni (faol sinf kesimida) qaytaradi."""
     user = await _resolve_user(request)
     user_id = user["user_id"] if user else None
+    classes = await get_school_classes(only_active=True)
+    valid_class_names = {c["name"] for c in classes}
+
+    requested_grade = request.query.get("grade", "").strip()
+    user_grade = (user.get("grade") or "").strip() if user else ""
+    active_grade = requested_grade if requested_grade in valid_class_names else (user_grade if user_grade in valid_class_names else "")
 
     subjects_out = []
-    for s in CERT_SUBJECTS:
-        counts = await get_question_count_by_category(s["id"])
-        subjects_out.append({
-            **s,
-            "counts": counts,
-            "total_questions": sum(counts.values())
-        })
+    if active_grade:
+        db_subs = await get_grade_subject_breakdown(active_grade)
+        for s in db_subs:
+            counts = await get_question_count_by_category(s["id"], grade=active_grade)
+            subjects_out.append({
+                **s,
+                "counts": counts,
+                "total_questions": counts.get("__total__", 0)
+            })
+    else:
+        for s in CERT_SUBJECTS:
+            counts = await get_question_count_by_category(s["id"])
+            subjects_out.append({
+                **s,
+                "counts": counts,
+                "total_questions": counts.get("__total__", sum(counts.values()))
+            })
 
     ranks = await get_user_full_ranks(user_id) if user_id else {"rank": 0, "total_users": 0, "region_rank": 0}
     daily_status = await get_daily_5_status(user_id) if user_id else None
@@ -119,6 +143,8 @@ async def api_bootstrap(request: web.Request) -> web.Response:
     return web.json_response({
         "ok": True,
         "authenticated": bool(user),
+        "active_grade": active_grade,
+        "classes": [{"id": c["id"], "name": c["name"]} for c in classes],
         "user": {
             "user_id": user["user_id"],
             "full_name": user["full_name"],
@@ -132,7 +158,7 @@ async def api_bootstrap(request: web.Request) -> web.Response:
             "region_rank": ranks.get("region_rank", 0),
         } if user else None,
         "subjects": subjects_out,
-        "categories": TEST_CATEGORIES,
+        "categories": GRADE_TEST_TYPES if active_grade else TEST_CATEGORIES,
         "regions": UZBEKISTAN_REGIONS,
         "daily5": {
             "is_completed": bool(daily_status["session"].get("is_completed")) if daily_status else False,
@@ -145,21 +171,40 @@ async def api_bootstrap(request: web.Request) -> web.Response:
 
 
 async def api_subject_detail(request: web.Request) -> web.Response:
-    """Fan ichidagi bo'limlar, mavzular va ishlangan testlar."""
+    """Tanlangan sinf va fan ichidagi bo'limlar, boblar, mavzular va ishlangan testlar."""
     subject_id = int(request.match_info["subject_id"])
+    grade = request.query.get("grade", "").strip() or None
     user = await _resolve_user(request)
-    counts = await get_question_count_by_category(subject_id)
-    topics = await get_topics_by_subject_and_category(subject_id, "mavzulashtirilgan")
-    completed = await get_user_test_results(user["user_id"], subject_id=subject_id, limit=15) if user else []
+    if not grade and user and (user.get("grade") or "") != "Ko'rsatilmagan":
+        classes = await get_school_classes(only_active=True)
+        if user["grade"] in {c["name"] for c in classes}:
+            grade = user["grade"]
+
+    counts = await get_question_count_by_category(subject_id, grade=grade)
+    chapters = [c for c in await get_chapters_by_grade_subject(subject_id, grade) if c["cnt"] > 0] if grade else []
+    topics = (
+        [t for t in await get_topics_by_grade_subject(subject_id, grade) if t["cnt"] > 0]
+        if grade
+        else await get_topics_by_subject_and_category(subject_id, "mavzulashtirilgan")
+    )
+    completed = await get_user_test_results(user["user_id"], subject_id=subject_id, grade=grade, limit=15) if user else []
+    db_sub = await get_subject_by_id(subject_id)
+    sub_obj = (
+        {"id": db_sub["id"], "name": db_sub["name"], "icon": db_sub.get("icon", "📘")}
+        if db_sub else CERT_SUBJECT_BY_ID.get(subject_id, {"id": subject_id, "name": "Fan", "icon": "📘"})
+    )
 
     return web.json_response({
         "ok": True,
-        "subject": CERT_SUBJECT_BY_ID.get(subject_id, {"id": subject_id, "name": "Fan", "icon": "📘"}),
+        "grade": grade or "",
+        "subject": sub_obj,
         "counts": counts,
+        "chapters": chapters,
         "topics": topics,
         "completed": [
             {
                 "id": r["id"],
+                "grade": r.get("grade", ""),
                 "category": r.get("category", "umumiy"),
                 "test_title": r.get("test_title", ""),
                 "correct_answers": r["correct_answers"],
@@ -174,24 +219,33 @@ async def api_subject_detail(request: web.Request) -> web.Response:
 
 
 async def api_get_questions(request: web.Request) -> web.Response:
-    """Test boshlash uchun savollarni berish (to'g'ri javobni yashirgan holda)."""
+    """Sinf, fan, test turi, bob va mavzu bo'yicha savollarni berish (to'g'ri javobsiz)."""
     subject_id = int(request.query.get("subject_id", "1"))
-    category = request.query.get("category", "milliy_sertifikat")
+    grade = request.query.get("grade", "").strip() or None
+    category = request.query.get("category", "namunaviy")
+    chapter = request.query.get("chapter") or None
     topic = request.query.get("topic") or None
+    shuffle = request.query.get("shuffle", "true").lower() != "false"
     limit = min(50, max(1, int(request.query.get("limit", "10"))))
 
     questions = await get_questions_filtered(
         subject_id=subject_id,
+        grade=grade,
         category=category if category != "umumiy" else None,
+        chapter=chapter,
         topic=topic,
-        limit=limit
+        limit=limit,
+        shuffle=shuffle,
     )
 
     safe_questions = [
         {
             "id": q["id"],
+            "grade": q.get("grade", ""),
+            "chapter": q.get("chapter", ""),
             "topic": q.get("topic", "Umumiy"),
-            "difficulty": q.get("difficulty", "medium"),
+            "difficulty": q.get("difficulty", "o'rta"),
+            "source": q.get("source", ""),
             "points": q.get("points", 2),
             "question_text": q["question_text"],
             "options": {
@@ -207,11 +261,12 @@ async def api_get_questions(request: web.Request) -> web.Response:
 
 
 async def api_submit_test(request: web.Request) -> web.Response:
-    """Test javoblarini tekshiradi, batafsil yechimlarni qaytaradi va bazaga saqlaydi."""
+    """Test javoblarini tekshiradi, batafsil yechimlarni qaytaradi va sinf/fan kesimida saqlaydi."""
     user = await _resolve_user(request)
     body = await request.json()
 
     subject_id = int(body.get("subject_id", 1))
+    grade = str(body.get("grade", "")).strip()
     category = str(body.get("category", "namunaviy"))
     test_title = str(body.get("test_title", "Test"))
     duration_seconds = int(body.get("duration_seconds", 0))
@@ -248,6 +303,10 @@ async def api_submit_test(request: web.Request) -> web.Response:
 
         detailed.append({
             "question_id": qid,
+            "grade": q.get("grade") or grade,
+            "chapter": q.get("chapter", ""),
+            "topic": q.get("topic", ""),
+            "source": q.get("source", ""),
             "question_text": q["question_text"],
             "options": {
                 "A": q["option_a"],
@@ -278,7 +337,8 @@ async def api_submit_test(request: web.Request) -> web.Response:
             test_title=test_title,
             answers=detailed,
             points_earned=points_earned,
-            duration_seconds=duration_seconds
+            duration_seconds=duration_seconds,
+            grade=grade
         )
         result_id = saved["id"]
 
@@ -419,10 +479,12 @@ async def api_results_list(request: web.Request) -> web.Response:
             "best_percent": summary["best_percent"],
             "avg_percent": summary["avg_percent"],
             "by_subject": summary["by_subject"],
+            "weak_topics": summary.get("weak_topics", []),
         },
         "results": [
             {
                 "id": r["id"],
+                "grade": r.get("grade", ""),
                 "subject_id": r["subject_id"],
                 "subject_name": r["subject_name"],
                 "subject_icon": r["subject_icon"],
@@ -478,6 +540,20 @@ async def api_update_region(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "region": region})
 
 
+async def api_update_grade(request: web.Request) -> web.Response:
+    """Foydalanuvchi sinfini yangilash."""
+    user = await _resolve_user(request)
+    if not user:
+        return web.json_response({"ok": False, "error": "Telegram orqali oching"}, status=401)
+    body = await request.json()
+    grade = str(body.get("grade", "")).strip()
+    classes = await get_school_classes(only_active=True)
+    if grade not in {c["name"] for c in classes}:
+        return web.json_response({"ok": False, "error": "Noto'g'ri sinf"}, status=400)
+    await update_user_profile(user["user_id"], grade=grade)
+    return web.json_response({"ok": True, "grade": grade})
+
+
 def register_webapp_routes(app: web.Application):
     """WebApp va API yo'nalishlarini aiohttp ilovasiga ulash."""
     app.router.add_get("/webapp", serve_webapp_index)
@@ -492,3 +568,4 @@ def register_webapp_routes(app: web.Application):
     app.router.add_get("/api/results", api_results_list)
     app.router.add_get("/api/results/{result_id}", api_result_detail)
     app.router.add_post("/api/profile/region", api_update_region)
+    app.router.add_post("/api/profile/grade", api_update_grade)
