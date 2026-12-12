@@ -1,18 +1,20 @@
 from aiogram import Router, F, Bot
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from config import ADMIN_IDS
+from config import ADMIN_IDS, WEBHOOK_URL
 from database import (
-    get_or_create_user, get_user, update_user_profile, get_user_rank,
+    get_or_create_user, get_user, update_user_profile, update_user_region, get_user_rank,
+    get_user_stats_summary, get_user_test_results, get_test_result_by_id,
     set_user_subscribed_insta, is_user_subscribed_insta
 )
 from keyboards import (
     get_main_keyboard,
     get_cancel_keyboard,
     get_profile_keyboard,
+    get_regions_keyboard,
     get_subjects_keyboard,
     get_rating_menu_keyboard,
     get_daily_menu_keyboard,
@@ -20,9 +22,29 @@ from keyboards import (
     get_instagram_sub_keyboard
 )
 from states import EditProfileStates, InstagramVerifyStates
-from utils import is_admin, format_user_profile, escape_html
+from utils import (
+    is_admin, format_user_profile, escape_html,
+    UZBEKISTAN_REGIONS, TEST_CATEGORY_MAP, get_certificate_grade
+)
 
 router = Router()
+
+
+def _build_welcome_text(full_name: str, confirmed: bool = False) -> str:
+    prefix = "🎉 <b>TABRIKLAYMIZ! OBUNANGIZ TASDIQLANDI!</b>\n\n" if confirmed else ""
+    return (
+        f"{prefix}"
+        f"Assalomu alaykum, <b>{escape_html(full_name)}</b>!\n\n"
+        f"🎓 <b>MILLIY SERTIFIKAT AI</b> — O‘zbekiston Milliy sertifikat imtihonlariga tayyorlovchi zamonaviy ta'lim platformasiga xush kelibsiz!\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"📘 <b>7 ta asosiy fan:</b> Matematika, Fizika, Tarix, Kimyo, Ona tili, Biologiya, Ingliz tili\n"
+        f"📝 <b>6 ta tayyorgarlik bo‘limi:</b> Milliy sertifikat, Namunaviy, Murakkab, Repetitsion, Mavzulashtirilgan va Ishlangan testlar\n"
+        f"📅 <b>Kunlik 5 ta savol:</b> Har kuni yangi mashqlar va kunlik seriya (streak)\n"
+        f"🌍 <b>Reyting tizimi:</b> Umumiy, fanlar bo‘yicha va viloyatlar TOP-10\n"
+        f"📚 <b>Elektron kutubxona:</b> 5–11-sinf darsliklari va PDF kitoblar\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"👇 <i>Pastdagi menyudan kerakli fan yoki bo‘limni tanlang:</i>"
+    )
 
 
 @router.callback_query(F.data == "check_insta_sub")
@@ -30,7 +52,7 @@ async def process_insta_verification(call: CallbackQuery, state: FSMContext):
     """Instagram obunasini tasdiqlash tugmasi bosilganda avtomatik bot menyusini chiqarish."""
     await state.clear()
     user_id = call.from_user.id
-    full_name = escape_html(call.from_user.full_name or "O'quvchi")
+    full_name = call.from_user.full_name or "O'quvchi"
 
     # Obunani bazada tasdiqlash
     await set_user_subscribed_insta(user_id, is_sub=True)
@@ -41,20 +63,8 @@ async def process_insta_verification(call: CallbackQuery, state: FSMContext):
     except Exception:
         pass
 
-    welcome_text = (
-        f"🎉 <b>TABRIKLAYMIZ! OBUNANGIZ TASDIQLANDI!</b>\n\n"
-        f"Assalomu alaykum, <b>{full_name}</b>!\n\n"
-        f"<b>«BILIM KUTUBXONASI»</b> — zamonaviy o‘quv platformasiga xush kelibsiz! 🎓\n\n"
-        f"Bu yerda siz:\n"
-        f"📚 <i>Barcha fanlar bo‘yicha elektron darsliklar va kitoblarni o‘qishingiz;</i>\n"
-        f"📝 <i>Bilimingizni sinash uchun turli testlarni yechishingiz;</i>\n"
-        f"🏆 <i>O‘quvchilar o‘rtasida o‘z reytingingizni oshirishingiz;</i>\n"
-        f"💡 <i>Har kuni qiziqarli ilmiy faktlar va savollardan xabardor bo‘lishingiz mumkin.</i>\n\n"
-        f"O‘zingizga kerakli bo‘limni tanlang:"
-    )
-
     await call.message.answer(
-        text=welcome_text,
+        text=_build_welcome_text(full_name, confirmed=True),
         reply_markup=get_main_keyboard(is_admin=admin_flag),
         parse_mode="HTML"
     )
@@ -104,22 +114,27 @@ async def cmd_start(message: Message, state: FSMContext):
             )
             return
 
-    welcome_text = (
-        f"Assalomu alaykum, <b>{escape_html(full_name)}</b>!\n\n"
-        f"<b>«BILIM KUTUBXONASI»</b> — zamonaviy o‘quv platformasiga xush kelibsiz! 🎓\n\n"
-        f"Bu yerda siz:\n"
-        f"📚 <i>Barcha fanlar bo‘yicha elektron darsliklar va kitoblarni o‘qishingiz;</i>\n"
-        f"📝 <i>Bilimingizni sinash uchun turli testlarni yechishingiz;</i>\n"
-        f"🏆 <i>O‘quvchilar o‘rtasida o‘z reytingingizni oshirishingiz;</i>\n"
-        f"💡 <i>Har kuni qiziqarli ilmiy faktlar va savollardan xabardor bo‘lishingiz mumkin.</i>\n\n"
-        f"O‘zingizga kerakli bo‘limni tanlang:"
-    )
-
     await message.answer(
-        text=welcome_text,
+        text=_build_welcome_text(full_name, confirmed=False),
         reply_markup=get_main_keyboard(is_admin=admin_flag),
         parse_mode="HTML"
     )
+
+    # Agar HTTPS WebApp mavjud bo'lsa, Dark Mode ilova kartochkasini ko'rsatish
+    if WEBHOOK_URL and WEBHOOK_URL.startswith("https://"):
+        builder = InlineKeyboardBuilder()
+        builder.button(
+            text="🌑 Dark Mode Ilovani ochish (Milliy Sertifikat AI)",
+            web_app=WebAppInfo(url=f"{WEBHOOK_URL.rstrip('/')}/webapp")
+        )
+        builder.button(text="🌍 Viloyatni tanlash", callback_data="edit_profile:region")
+        builder.adjust(1)
+        await message.answer(
+            "✨ <b>Zamonaviy Dark Mode interfeys tayyor!</b>\n"
+            "Ilova ko‘rinishida ishlash yoki viloyatingizni belgilash uchun quyidagi tugmalardan foydalaning:",
+            reply_markup=builder.as_markup(),
+            parse_mode="HTML"
+        )
 
 
 
@@ -245,3 +260,211 @@ async def process_new_grade(message: Message, state: FSMContext):
         reply_markup=get_main_keyboard(is_admin=admin_flag),
         parse_mode="HTML"
     )
+
+
+@router.callback_query(F.data == "edit_profile:region")
+async def start_edit_region(call: CallbackQuery):
+    """Viloyatni tanlash menyusi."""
+    await call.message.answer(
+        "🌍 <b>VILOYAT YOKI HUDUDINGIZNI TANLANG</b>\n\n"
+        "Bu «Viloyatlar TOP-10» reytingida qatnashishingiz uchun zarur:",
+        reply_markup=get_regions_keyboard(action_prefix="set_region"),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("set_region:"))
+async def process_set_region(call: CallbackQuery):
+    """Tanlangan viloyatni bazaga saqlash."""
+    idx = int(call.data.split(":")[1])
+    if idx < 0 or idx >= len(UZBEKISTAN_REGIONS):
+        await call.answer("Noto'g'ri hudud!", show_alert=True)
+        return
+    region = UZBEKISTAN_REGIONS[idx]
+    await update_user_region(user_id=call.from_user.id, region=region)
+    user = await get_user(call.from_user.id)
+    rank_info = await get_user_rank(call.from_user.id)
+
+    try:
+        await call.message.edit_text(
+            f"✅ Hududingiz muvaffaqiyatli saqlandi: <b>{escape_html(region)}</b>\n\n"
+            + format_user_profile(user, rank_info),
+            reply_markup=get_profile_keyboard(),
+            parse_mode="HTML"
+        )
+    except Exception:
+        await call.message.answer(
+            f"✅ Hududingiz saqlandi: <b>{escape_html(region)}</b>",
+            reply_markup=get_profile_keyboard(),
+            parse_mode="HTML"
+        )
+    await call.answer(f"📍 {region} tanlandi!")
+
+
+# ==================== MENING NATIJALARIM ====================
+
+async def _render_my_results(user_id: int):
+    summary = await get_user_stats_summary(user_id)
+    recent = await get_user_test_results(user_id=user_id, limit=8)
+    user = summary.get("user", {})
+    rank_info = await get_user_rank(user_id)
+
+    tests_done = summary.get("tests_done", 0)
+    total_q = summary.get("total_q", 0)
+    total_corr = summary.get("total_corr", 0)
+    avg_pct = summary.get("avg_percent", 0)
+    best_pct = summary.get("best_percent", 0)
+    total_score = user.get("total_score", 0)
+    streak = user.get("streak_days", 0) or 0
+    cert = get_certificate_grade(avg_pct)
+
+    lines = [
+        "<b>📊 MENING NATIJALARIM — MILLIY SERTIFIKAT AI</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"🏆 <b>Umumiy o‘rningiz:</b> {rank_info.get('rank', 0)}-o‘rin (jami {rank_info.get('total_users', 0)} nafar)",
+        f"⭐️ <b>Umumiy ball:</b> {total_score} ball",
+        f"📝 <b>Ishlangan testlar:</b> {tests_done} ta ({total_corr}/{total_q} to‘g‘ri)",
+        f"📈 <b>O‘rtacha natija:</b> {avg_pct}%  |  🌟 <b>Eng yaxshi:</b> {best_pct}%",
+        f"🎖 <b>O‘rtacha daraja:</b> {cert['badge']}",
+        f"🔥 <b>Kunlik mashq seriyasi:</b> {streak} kun",
+    ]
+
+    by_sub = summary.get("by_subject", [])
+    if by_sub:
+        lines.append("\n<b>📚 Fanlar bo‘yicha natijalar:</b>")
+        for s in by_sub[:7]:
+            lines.append(
+                f"  {s['subject_icon']} <b>{escape_html(s['subject_name'])}:</b> "
+                f"{s['tests_done']} ta test • o‘rtacha {round(s['avg_percent'] or 0, 1)}% • {s['total_score']} ball"
+            )
+
+    builder = InlineKeyboardBuilder()
+    if recent:
+        lines.append("\n<i>👇 Batafsil yechim va tahlilni ko‘rish uchun testni tanlang:</i>")
+        for r in recent[:6]:
+            pct = r.get("percent", 0)
+            cat_info = TEST_CATEGORY_MAP.get(r.get("category", ""), {})
+            cat_icon = cat_info.get("icon", "📝")
+            builder.button(
+                text=f"{r['subject_icon']} {r['subject_name']} {cat_icon} {r['correct_answers']}/{r['total_questions']} ({pct}%)",
+                callback_data=f"view_result:{r['id']}"
+            )
+    else:
+        lines.append("\n<i>Hozircha ishlangan testlar yo‘q. Istalgan fanni tanlab test boshlang!</i>")
+
+    builder.adjust(1)
+    builder.row(InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="back_to_main"))
+    return "\n".join(lines), builder.as_markup()
+
+
+@router.message(F.text == "📊 Mening natijalarim")
+async def show_my_results_msg(message: Message, state: FSMContext):
+    """Mening natijalarim bo'limi."""
+    await state.clear()
+    text, markup = await _render_my_results(message.from_user.id)
+    await message.answer(text, reply_markup=markup, parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("my_results:"))
+async def show_my_results_cb(call: CallbackQuery):
+    """Inline orqali Mening natijalarim bo'limini ochish."""
+    text, markup = await _render_my_results(call.from_user.id)
+    try:
+        await call.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+    except Exception:
+        await call.message.answer(text, reply_markup=markup, parse_mode="HTML")
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("view_result:"))
+async def view_single_result(call: CallbackQuery):
+    """Bitta ishlangan test natijasini batafsil ko'rish."""
+    result_id = int(call.data.split(":")[1])
+    res = await get_test_result_by_id(result_id, user_id=call.from_user.id)
+    if not res:
+        await call.answer("Natija topilmadi!", show_alert=True)
+        return
+
+    total_q = res["total_questions"]
+    corr = res["correct_answers"]
+    wrong = res.get("wrong_answers") or max(0, total_q - corr)
+    pct = res.get("percent") or round((corr / max(1, total_q)) * 100, 1)
+    cert = get_certificate_grade(pct)
+    cat_title = TEST_CATEGORY_MAP.get(res.get("category", ""), {}).get("title", res.get("category", "Test"))
+
+    text = (
+        f"{res['subject_icon']} <b>{escape_html(res['subject_name'])} — {escape_html(cat_title)}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"⭐️ <b>Umumiy ball:</b> +{res['score']} ball\n"
+        f"✅ <b>To‘g‘ri javoblar:</b> {corr} ta\n"
+        f"❌ <b>Noto‘g‘ri javoblar:</b> {wrong} ta\n"
+        f"📈 <b>Natija foizi:</b> {pct}%\n"
+        f"🎖 <b>Sertifikat darajasi:</b> {cert['badge']} ({cert['label']})\n"
+        f"🕒 <b>Sana:</b> {str(res.get('completed_at', ''))[:16]}\n"
+    )
+
+    builder = InlineKeyboardBuilder()
+    if res.get("answers"):
+        builder.button(text="📖 Batafsil tahlil va yechimlar", callback_data=f"review_q:{result_id}:0")
+    builder.button(text="🔄 Qayta test topshirish", callback_data=f"cert_sub:{res['subject_id']}")
+    builder.button(text="📊 Barcha natijalarim", callback_data="my_results:0")
+    builder.button(text="🏠 Asosiy menyu", callback_data="back_to_main")
+    builder.adjust(1)
+
+    await call.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="HTML")
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("review_q:"))
+async def review_result_questions(call: CallbackQuery):
+    """Har bir savolning to'g'ri javobi va batafsil yechimini sahifalab ko'rsatish."""
+    parts = call.data.split(":")
+    result_id = int(parts[1])
+    page = int(parts[2])
+
+    res = await get_test_result_by_id(result_id, user_id=call.from_user.id)
+    if not res or not res.get("answers"):
+        await call.answer("Bu test uchun batafsil tahlil mavjud emas.", show_alert=True)
+        return
+
+    answers = res["answers"]
+    per_page = 3
+    start = page * per_page
+    chunk = answers[start:start + per_page]
+
+    lines = [
+        f"📖 <b>BATAFSIL TAHLIL VA YECHIMLAR</b> ({res['subject_icon']} {escape_html(res['subject_name'])})",
+        f"<i>Savollar {start + 1}–{min(start + per_page, len(answers))} / {len(answers)}</i>\n"
+    ]
+
+    for idx, item in enumerate(chunk, start=start + 1):
+        status_icon = "✅" if item.get("is_correct") else "❌"
+        sel = item.get("selected") or "—"
+        corr = item.get("correct", "?")
+        q_text = escape_html(item.get("question_text") or item.get("question", ""))
+        expl = escape_html(item.get("explanation") or "Izoh kiritilmagan.")
+        opts = item.get("options", {})
+        corr_txt = escape_html(opts.get(corr, "")) if isinstance(opts, dict) else ""
+        corr_display = f"{corr} ({corr_txt})" if corr_txt else corr
+
+        lines.append(
+            f"<b>{idx}. {status_icon} {q_text}</b>\n"
+            f"   👤 Sizning javobingiz: <b>{escape_html(sel)}</b>\n"
+            f"   🎯 To‘g‘ri javob: <b>{corr_display}</b>\n"
+            f"   💡 <i>Yechim: {expl}</i>\n"
+        )
+
+    builder = InlineKeyboardBuilder()
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="⬅️ Oldingi", callback_data=f"review_q:{result_id}:{page - 1}"))
+    if start + per_page < len(answers):
+        nav.append(InlineKeyboardButton(text="Keyingi ➡️", callback_data=f"review_q:{result_id}:{page + 1}"))
+    if nav:
+        builder.row(*nav)
+    builder.row(InlineKeyboardButton(text="🔙 Natijaga qaytish", callback_data=f"view_result:{result_id}"))
+    builder.row(InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="back_to_main"))
+
+    await call.message.edit_text("\n".join(lines), reply_markup=builder.as_markup(), parse_mode="HTML")
+    await call.answer()

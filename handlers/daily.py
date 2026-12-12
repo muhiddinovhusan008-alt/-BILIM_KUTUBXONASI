@@ -14,14 +14,18 @@ from database import (
     get_daily_question,
     has_user_answered_daily,
     record_daily_answer,
-    get_subject_by_id
+    get_subject_by_id,
+    get_or_create_daily_5_session,
+    submit_daily_5_answer,
+    get_daily_5_status,
 )
 from keyboards import (
     get_daily_menu_keyboard,
     get_daily_question_keyboard,
+    get_daily_5_keyboard,
     get_subjects_keyboard
 )
-from utils import escape_html
+from utils import escape_html, get_certificate_grade
 
 router = Router()
 
@@ -234,3 +238,127 @@ async def process_daily_answer(call: CallbackQuery):
 
     await call.message.edit_text(result_text, reply_markup=builder.as_markup(), parse_mode="HTML")
     await call.answer()
+
+
+# ==================== KUNLIK 5 TA SAVOL (SERIYA / STREAK) ====================
+
+def _format_daily_5_completed_summary(session: dict, completed_days: int = 0) -> tuple:
+    answers = session.get("answers", [])
+    total = max(1, len(session.get("questions", [])) or len(answers))
+    corr = session.get("correct_count", 0)
+    wrong = max(0, total - corr)
+    pct = round((corr / total) * 100, 1)
+    streak = session.get("streak_days", 0)
+    score_earned = session.get("score_earned", 0)
+    cert = get_certificate_grade(pct)
+
+    lines = [
+        "📅 <b>BUGUNGI «KUNLIK 5 TA SAVOL» YAKUNLANDI!</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"🔥 <b>Ketma-ket mashq seriyasi (Streak):</b> {streak} kun",
+        f"📆 <b>Jami mashq qilingan kunlar:</b> {completed_days} kun" if completed_days else "",
+        f"⭐️ <b>Bugungi ball:</b> +{score_earned} ball",
+        f"✅ <b>To‘g‘ri:</b> {corr} ta  |  ❌ <b>Noto‘g‘ri:</b> {wrong} ta",
+        f"📈 <b>Natija:</b> {pct}% ({cert['badge']})\n",
+        "<b>📖 Yechimlar va tushuntirishlar:</b>",
+    ]
+    for i, a in enumerate(answers, start=1):
+        icon = "✅" if a.get("is_correct") else "❌"
+        expl = escape_html(a.get("explanation") or "Izoh kiritilmagan.")
+        lines.append(
+            f"\n<b>{i}. {icon} {escape_html(a.get('question_text', ''))}</b>\n"
+            f"   Siz: <b>{escape_html(a.get('selected', ''))}</b> | To‘g‘ri: <b>{escape_html(a.get('correct', ''))}</b>\n"
+            f"   💡 <i>{expl}</i>"
+        )
+
+    lines = [line for line in lines if line != ""]
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🏆 Umumiy reyting", callback_data="rating:top")
+    builder.button(text="🏠 Asosiy menyu", callback_data="back_to_main")
+    builder.adjust(1)
+    return "\n".join(lines), builder.as_markup()
+
+
+def _format_daily_5_question(session: dict) -> tuple:
+    questions = session.get("questions", [])
+    idx = session.get("current_index", 0)
+    total = len(questions)
+    streak = session.get("streak_days", 0)
+    q = questions[idx]
+    bar = "🟦" * (idx + 1) + "⬜" * max(0, total - (idx + 1))
+
+    text = (
+        f"📅 <b>KUNLIK 5 TA SAVOL</b>  |  🔥 Seriya: <b>{streak} kun</b>\n"
+        f"{bar}  <b>{idx + 1}/{total}</b>\n"
+        f"{q.get('subject_icon', '📘')} <i>Fan: {escape_html(q.get('subject_name', 'Umumiy'))}</i>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"❓ <b>{escape_html(q['question_text'])}</b>\n\n"
+        f"<b>A)</b> {escape_html(q['option_a'])}\n"
+        f"<b>B)</b> {escape_html(q['option_b'])}\n"
+        f"<b>C)</b> {escape_html(q['option_c'])}\n"
+        f"<b>D)</b> {escape_html(q['option_d'])}\n\n"
+        f"<i>To‘g‘ri javobni tanlang:</i>"
+    )
+    return text, get_daily_5_keyboard()
+
+
+@router.message(F.text == "📅 Kunlik 5 ta savol")
+async def show_daily_5_msg(message: Message):
+    """Kunlik 5 ta savol bo'limini boshlash yoki natijani ko'rsatish."""
+    status = await get_daily_5_status(message.from_user.id)
+    session = status["session"]
+
+    if session.get("is_completed"):
+        text, markup = _format_daily_5_completed_summary(session, status.get("completed_days", 0))
+        await message.answer(text, reply_markup=markup, parse_mode="HTML")
+        return
+
+    if not session.get("questions"):
+        await message.answer("Hozircha kunlik savollar bazasi bo'sh. Tez orada qo'shiladi!")
+        return
+
+    text, markup = _format_daily_5_question(session)
+    await message.answer(text, reply_markup=markup, parse_mode="HTML")
+
+
+@router.callback_query(F.data == "daily5:start")
+async def start_daily_5_cb(call: CallbackQuery):
+    """Inline tugmadan Kunlik 5 ta savolni boshlash."""
+    status = await get_daily_5_status(call.from_user.id)
+    session = status["session"]
+
+    if session.get("is_completed"):
+        text, markup = _format_daily_5_completed_summary(session, status.get("completed_days", 0))
+        await call.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+        await call.answer()
+        return
+
+    text, markup = _format_daily_5_question(session)
+    await call.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("daily5_ans:"))
+async def process_daily_5_answer_cb(call: CallbackQuery):
+    """Kunlik 5 ta savoldan biriga javob berilganda."""
+    selected = call.data.split(":")[1].upper()
+    res = await submit_daily_5_answer(call.from_user.id, selected)
+
+    if res.get("already_completed"):
+        session = res["session"]
+        text, markup = _format_daily_5_completed_summary(session)
+        await call.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+        await call.answer("Bugungi 5 ta savol allaqachon yakunlangan!")
+        return
+
+    session = res["session"]
+    if res.get("completed"):
+        status = await get_daily_5_status(call.from_user.id)
+        text, markup = _format_daily_5_completed_summary(session, status.get("completed_days", 0))
+        await call.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+        await call.answer(f"🎉 Yakunlandi! +{res.get('score_earned', 0)} ball!")
+    else:
+        feedback = "✅ To'g'ri!" if res.get("last_answer_correct") else f"❌ Noto'g'ri (To'g'ri: {res.get('correct_option')})"
+        text, markup = _format_daily_5_question(session)
+        await call.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+        await call.answer(feedback)

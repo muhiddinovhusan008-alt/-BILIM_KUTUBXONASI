@@ -8,6 +8,7 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
 from config import DB_PATH
+from .seed_questions import seed_milliy_sertifikat_questions
 
 logger = logging.getLogger(__name__)
 
@@ -16,14 +17,21 @@ logger = logging.getLogger(__name__)
 async def get_db():
     """Ma'lumotlar bazasiga ulanish uchun asinxron context manager."""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=30.0) as db:
         db.row_factory = aiosqlite.Row
+        await db.execute("PRAGMA busy_timeout = 5000")
         yield db
 
 
 async def init_db():
     """Barcha jadvallarni yaratadi va boshlang'ich ma'lumotlarni yuklaydi."""
     async with get_db() as db:
+        # Ko'p foydalanuvchilar bir vaqtda ishlashi uchun WAL rejimi
+        try:
+            await db.execute("PRAGMA journal_mode = WAL")
+        except Exception:
+            pass
+
         # 1. Foydalanuvchilar jadvali
         await db.execute("""
             CREATE TABLE IF NOT EXISTS users (
@@ -31,19 +39,28 @@ async def init_db():
                 full_name TEXT NOT NULL,
                 username TEXT,
                 grade TEXT DEFAULT 'Ko''rsatilmagan',
+                region TEXT DEFAULT 'Ko''rsatilmagan',
                 total_score INTEGER DEFAULT 0,
                 tests_count INTEGER DEFAULT 0,
+                streak_days INTEGER DEFAULT 0,
+                last_daily_date TEXT DEFAULT NULL,
                 is_subscribed_insta INTEGER DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
-        # Eski bazalar uchun migratsiya
-        try:
-            await db.execute("ALTER TABLE users ADD COLUMN is_subscribed_insta INTEGER DEFAULT 0")
-        except Exception:
-            pass
+        # Eski bazalar uchun xavfsiz migratsiyalar
+        for alter_sql in [
+            "ALTER TABLE users ADD COLUMN is_subscribed_insta INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN region TEXT DEFAULT 'Ko''rsatilmagan'",
+            "ALTER TABLE users ADD COLUMN streak_days INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN last_daily_date TEXT DEFAULT NULL",
+        ]:
+            try:
+                await db.execute(alter_sql)
+            except Exception:
+                pass
 
         # 2. Fanlar jadvali
         await db.execute("""
@@ -78,6 +95,10 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS questions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 subject_id INTEGER NOT NULL,
+                category TEXT DEFAULT 'namunaviy',
+                topic TEXT DEFAULT 'Umumiy',
+                difficulty TEXT DEFAULT 'medium',
+                points INTEGER DEFAULT 2,
                 question_text TEXT NOT NULL,
                 option_a TEXT NOT NULL,
                 option_b TEXT NOT NULL,
@@ -90,18 +111,67 @@ async def init_db():
             )
         """)
 
+        for alter_sql in [
+            "ALTER TABLE questions ADD COLUMN category TEXT DEFAULT 'namunaviy'",
+            "ALTER TABLE questions ADD COLUMN topic TEXT DEFAULT 'Umumiy'",
+            "ALTER TABLE questions ADD COLUMN difficulty TEXT DEFAULT 'medium'",
+            "ALTER TABLE questions ADD COLUMN points INTEGER DEFAULT 2",
+        ]:
+            try:
+                await db.execute(alter_sql)
+            except Exception:
+                pass
+
         # 5. Test natijalari jadvali
         await db.execute("""
             CREATE TABLE IF NOT EXISTS test_results (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 subject_id INTEGER NOT NULL,
+                category TEXT DEFAULT 'umumiy',
+                test_title TEXT DEFAULT '',
                 total_questions INTEGER NOT NULL,
                 correct_answers INTEGER NOT NULL,
+                wrong_answers INTEGER DEFAULT 0,
+                percent REAL DEFAULT 0.0,
                 score INTEGER NOT NULL,
+                duration_seconds INTEGER DEFAULT 0,
+                answers_json TEXT DEFAULT '[]',
                 completed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE,
                 FOREIGN KEY (subject_id) REFERENCES subjects (id) ON DELETE CASCADE
+            )
+        """)
+
+        for alter_sql in [
+            "ALTER TABLE test_results ADD COLUMN category TEXT DEFAULT 'umumiy'",
+            "ALTER TABLE test_results ADD COLUMN test_title TEXT DEFAULT ''",
+            "ALTER TABLE test_results ADD COLUMN wrong_answers INTEGER DEFAULT 0",
+            "ALTER TABLE test_results ADD COLUMN percent REAL DEFAULT 0.0",
+            "ALTER TABLE test_results ADD COLUMN duration_seconds INTEGER DEFAULT 0",
+            "ALTER TABLE test_results ADD COLUMN answers_json TEXT DEFAULT '[]'",
+        ]:
+            try:
+                await db.execute(alter_sql)
+            except Exception:
+                pass
+
+        # 5b. Kunlik 5 ta savol sessiyalari (streak bilan)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS daily_5_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                date_str TEXT NOT NULL,
+                question_ids_json TEXT NOT NULL,
+                answers_json TEXT DEFAULT '[]',
+                current_index INTEGER DEFAULT 0,
+                correct_count INTEGER DEFAULT 0,
+                score_earned INTEGER DEFAULT 0,
+                is_completed INTEGER DEFAULT 0,
+                completed_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(user_id, date_str),
+                FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE
             )
         """)
 
@@ -164,6 +234,8 @@ async def init_db():
 
         # Boshlang'ich ma'lumotlarni kiritish
         await seed_initial_data(db)
+        # Milliy Sertifikat AI test bazasini yuklash / yangilash
+        await seed_milliy_sertifikat_questions(db)
 
 
 async def seed_initial_data(db: aiosqlite.Connection):

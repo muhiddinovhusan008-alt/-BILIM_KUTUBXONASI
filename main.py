@@ -13,6 +13,7 @@ from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import MenuButtonWebApp, WebAppInfo
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
 from config import (
@@ -28,6 +29,7 @@ from config import (
 from database import init_db
 from handlers import setup_routers
 from middlewares import InstagramSubscriptionMiddleware
+from webapp.server import register_webapp_routes
 
 # Logging konfiguratsiyasi
 logging.basicConfig(
@@ -69,6 +71,17 @@ async def on_startup(bot: Bot):
             logger.info("Webhook muvaffaqiyatli o'rnatildi!")
         except Exception as e:
             logger.error(f"Webhook o'rnatishda xatolik: {e}")
+
+        if WEBHOOK_URL.startswith("https://"):
+            try:
+                await bot.set_chat_menu_button(
+                    menu_button=MenuButtonWebApp(
+                        text="📱 Ilova",
+                        web_app=WebAppInfo(url=f"{WEBHOOK_URL.rstrip('/')}/webapp")
+                    )
+                )
+            except Exception as e:
+                logger.warning(f"MenuButtonWebApp o'rnatilmadi: {e}")
 
     try:
         bot_info = await bot.get_me()
@@ -208,6 +221,7 @@ def main():
     # Health check yo'nalishlari (Render va monitoring tizimlari uchun)
     app.router.add_get("/", health_check)
     app.router.add_get("/health", health_check)
+    register_webapp_routes(app)
 
     if WEBHOOK_URL:
         # ==================== RENDER FREE WEB SERVICE (WEBHOOK REJIMI) ====================

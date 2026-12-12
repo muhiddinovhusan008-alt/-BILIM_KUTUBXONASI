@@ -48,6 +48,8 @@ class AdminDeleteBookStates(StatesGroup):
 
 class AdminAddQuestionStates(StatesGroup):
     waiting_for_subject = State()
+    waiting_for_category = State()
+    waiting_for_topic = State()
     waiting_for_question_text = State()
     waiting_for_option_a = State()
     waiting_for_option_b = State()
@@ -55,6 +57,18 @@ class AdminAddQuestionStates(StatesGroup):
     waiting_for_option_d = State()
     waiting_for_correct_option = State()
     waiting_for_explanation = State()
+
+
+class AdminEditQuestionStates(StatesGroup):
+    waiting_for_new_text = State()
+    waiting_for_new_option_a = State()
+    waiting_for_new_option_b = State()
+    waiting_for_new_option_c = State()
+    waiting_for_new_option_d = State()
+    waiting_for_new_correct = State()
+    waiting_for_new_explanation = State()
+    waiting_for_new_category = State()
+    waiting_for_new_topic = State()
 
 
 class AdminAddFactStates(StatesGroup):

@@ -21,6 +21,9 @@ from database import (
     get_book_by_id,
     add_question,
     get_questions_by_subject,
+    get_question_by_id,
+    update_question,
+    get_questions_paginated,
     delete_question,
     add_daily_fact,
     add_daily_question,
@@ -34,7 +37,11 @@ from keyboards import (
     get_admin_books_list_keyboard,
     get_admin_edit_fields_keyboard,
     get_admin_confirm_delete_keyboard,
+    get_admin_question_categories_keyboard,
+    get_admin_questions_list_keyboard,
+    get_admin_edit_question_fields_keyboard,
     get_subjects_keyboard,
+    get_cert_subjects_keyboard,
     get_grades_keyboard,
     get_main_keyboard
 )
@@ -43,11 +50,12 @@ from states import (
     AdminEditBookStates,
     AdminDeleteBookStates,
     AdminAddQuestionStates,
+    AdminEditQuestionStates,
     AdminAddFactStates,
     AdminAddDailyQuestionStates,
     AdminBroadcastStates
 )
-from utils import is_admin, escape_html
+from utils import is_admin, escape_html, TEST_CATEGORY_MAP
 
 router = Router()
 
@@ -635,7 +643,7 @@ async def start_add_question(call: CallbackQuery, state: FSMContext):
 
     await state.set_state(AdminAddQuestionStates.waiting_for_subject)
     await call.message.edit_text(
-        "<b>📝 YANGI TEST SAVOLI QO'SHISH (1/7)</b>\n\n"
+        "<b>📝 YANGI TEST SAVOLI QO'SHISH (1/9)</b>\n\n"
         "Savol qaysi fanga tegishli ekanligini tanlang:",
         reply_markup=get_subjects_keyboard(action_prefix="adm_q_sub"),
         parse_mode="HTML"
@@ -645,18 +653,51 @@ async def start_add_question(call: CallbackQuery, state: FSMContext):
 
 @router.callback_query(AdminAddQuestionStates.waiting_for_subject, F.data.startswith("adm_q_sub:"))
 async def process_question_subject(call: CallbackQuery, state: FSMContext):
-    """Fan tanlandi, savol matni so'raladi."""
+    """Fan tanlandi, bo'lim (kategoriya) so'raladi."""
     subject_id = int(call.data.split(":")[1])
     await state.update_data(subject_id=subject_id)
-    await state.set_state(AdminAddQuestionStates.waiting_for_question_text)
+    await state.set_state(AdminAddQuestionStates.waiting_for_category)
 
     await call.message.edit_text(
-        "<b>📝 YANGI TEST SAVOLI QO'SHISH (2/7)</b>\n\n"
-        "<b>Savol matnini</b> kiriting:",
+        "<b>📝 YANGI TEST SAVOLI QO'SHISH (2/9)</b>\n\n"
+        "Savol qaysi <b>bo'limga</b> tegishli ekanligini tanlang:",
+        reply_markup=get_admin_question_categories_keyboard(action_prefix="adm_q_cat"),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(AdminAddQuestionStates.waiting_for_category, F.data.startswith("adm_q_cat:"))
+async def process_question_category(call: CallbackQuery, state: FSMContext):
+    """Kategoriya tanlandi, mavzu so'raladi."""
+    cat_key = call.data.split(":")[1]
+    await state.update_data(category=cat_key)
+    await state.set_state(AdminAddQuestionStates.waiting_for_topic)
+
+    await call.message.edit_text(
+        "<b>📝 YANGI TEST SAVOLI QO'SHISH (3/9)</b>\n\n"
+        "Savol <b>mavzusini</b> kiriting (masalan: <i>Trigonometriya</i> yoki <i>Umumiy</i> uchun '.' yuboring):",
         reply_markup=get_admin_cancel_keyboard(),
         parse_mode="HTML"
     )
     await call.answer()
+
+
+@router.message(AdminAddQuestionStates.waiting_for_topic)
+async def process_question_topic(message: Message, state: FSMContext):
+    """Mavzu kiritildi, savol matni so'raladi."""
+    topic = message.text.strip()
+    if topic == ".":
+        topic = "Umumiy"
+    await state.update_data(topic=topic)
+    await state.set_state(AdminAddQuestionStates.waiting_for_question_text)
+
+    await message.answer(
+        "<b>📝 YANGI TEST SAVOLI QO'SHISH (4/9)</b>\n\n"
+        "<b>Savol matnini</b> kiriting:",
+        reply_markup=get_admin_cancel_keyboard(),
+        parse_mode="HTML"
+    )
 
 
 @router.message(AdminAddQuestionStates.waiting_for_question_text)
@@ -732,6 +773,10 @@ async def process_q_explanation(message: Message, state: FSMContext):
         expl = ""
 
     data = await state.get_data()
+    category = data.get("category", "namunaviy")
+    topic = data.get("topic", "Umumiy")
+    points = 3 if category in ("milliy_sertifikat", "repetitsion") else (4 if category == "murakkab" else 2)
+
     await add_question(
         subject_id=data["subject_id"],
         question_text=data["question_text"],
@@ -740,12 +785,18 @@ async def process_q_explanation(message: Message, state: FSMContext):
         option_c=data["option_c"],
         option_d=data["option_d"],
         correct_option=data["correct_option"],
-        explanation=expl
+        explanation=expl,
+        category=category,
+        topic=topic,
+        points=points,
     )
 
+    cat_title = TEST_CATEGORY_MAP.get(category, {}).get("title", category)
     await state.clear()
     await message.answer(
         "✅ <b>Yangi test savoli muvaffaqiyatli saqlandi!</b>\n\n"
+        f"📂 <b>Bo'lim:</b> {escape_html(cat_title)}\n"
+        f"📌 <b>Mavzu:</b> {escape_html(topic)}\n"
         f"❓ <b>Savol:</b> {escape_html(data['question_text'])}\n"
         f"🎯 <b>To'g'ri javob:</b> {data['correct_option']}",
         reply_markup=get_admin_main_keyboard(),
@@ -753,7 +804,241 @@ async def process_q_explanation(message: Message, state: FSMContext):
     )
 
 
-# ==================== TEST SAVOLLARINI O'CHIRISH ====================
+# ==================== TEST SAVOLLARINI TAHRIRLASH VA O'CHIRISH ====================
+
+@router.callback_query(F.data == "admin:edit_q_menu")
+async def choose_subject_to_edit_q(call: CallbackQuery):
+    """Savol tahrirlash uchun fan tanlash."""
+    if not is_admin(call.from_user.id):
+        return
+    await call.message.edit_text(
+        "<b>✏️ TEST SAVOLINI TAHRIRLASH</b>\n\nQaysi fan savollarini tahrirlamoqchisiz?",
+        reply_markup=get_subjects_keyboard(action_prefix="adm_eq_sub"),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm_eq_sub:"))
+async def list_questions_for_edit(call: CallbackQuery):
+    """Tahrirlash uchun savollar ro'yxati."""
+    subject_id = int(call.data.split(":")[1])
+    questions = await get_questions_paginated(subject_id=subject_id, limit=8, offset=0)
+    if not questions:
+        builder = InlineKeyboardBuilder()
+        builder.button(text="🔙 Admin panelga", callback_data="admin:menu")
+        await call.message.edit_text("Bu fanda hozircha savollar yo'q.", reply_markup=builder.as_markup())
+        await call.answer()
+        return
+
+    await call.message.edit_text(
+        "<b>✏️ Tahrirlash uchun savolni tanlang:</b>",
+        reply_markup=get_admin_questions_list_keyboard(questions, offset=0, action_type="edit", subject_id=subject_id),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm_q_page:"))
+async def paginate_admin_questions(call: CallbackQuery):
+    """Savollar ro'yxatini sahifalash."""
+    if not is_admin(call.from_user.id):
+        return
+    parts = call.data.split(":")
+    action_type = parts[1]
+    offset = max(0, int(parts[2]))
+    subject_id = int(parts[3]) if len(parts) > 3 else 0
+    questions = await get_questions_paginated(subject_id=subject_id or None, limit=8, offset=offset)
+    if not questions:
+        await call.answer("Boshqa savollar yo'q.", show_alert=True)
+        return
+    title = "✏️ Tahrirlash uchun savolni tanlang:" if action_type == "edit" else "🗑 O'chirish uchun savolni tanlang:"
+    await call.message.edit_text(
+        f"<b>{title}</b>",
+        reply_markup=get_admin_questions_list_keyboard(questions, offset=offset, action_type=action_type, subject_id=subject_id),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm_q_act:"))
+async def admin_question_action(call: CallbackQuery, state: FSMContext):
+    """Savol ustida amal (tahrirlash yoki o'chirish)."""
+    if not is_admin(call.from_user.id):
+        return
+    parts = call.data.split(":")
+    action_type = parts[1]
+    q_id = int(parts[2])
+    q = await get_question_by_id(q_id)
+    if not q:
+        await call.answer("Savol topilmadi!", show_alert=True)
+        return
+
+    if action_type == "edit":
+        cat_title = TEST_CATEGORY_MAP.get(q.get("category", ""), {}).get("title", q.get("category", "Umumiy"))
+        text = (
+            f"<b>✏️ SAVOL #{q['id']} NI TAHRIRLASH</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📚 <b>Fan:</b> {escape_html(q.get('subject_name', ''))}\n"
+            f"📂 <b>Bo'lim:</b> {escape_html(cat_title)} | 📌 <b>Mavzu:</b> {escape_html(q.get('topic', 'Umumiy'))}\n"
+            f"❓ <b>Savol:</b> {escape_html(q['question_text'])}\n"
+            f"A) {escape_html(q['option_a'])}\n"
+            f"B) {escape_html(q['option_b'])}\n"
+            f"C) {escape_html(q['option_c'])}\n"
+            f"D) {escape_html(q['option_d'])}\n"
+            f"🎯 <b>To'g'ri:</b> {q['correct_option']}\n"
+            f"💡 <b>Yechim:</b> {escape_html(q.get('explanation', '') or 'Yo‘q')}\n\n"
+            f"<i>Qaysi maydonni o'zgartirmoqchisiz?</i>"
+        )
+        await call.message.edit_text(
+            text,
+            reply_markup=get_admin_edit_question_fields_keyboard(q_id),
+            parse_mode="HTML"
+        )
+    elif action_type == "delete":
+        builder = InlineKeyboardBuilder()
+        builder.button(text="🗑 Ha, o'chirilsin", callback_data=f"adm_do_del_q:{q_id}:{q['subject_id']}")
+        builder.button(text="❌ Bekor qilish", callback_data=f"adm_del_sub:{q['subject_id']}")
+        builder.adjust(2)
+        await call.message.edit_text(
+            f"<b>⚠️ SAVOLNI O'CHIRISHNI TASDIQLANG</b>\n\n"
+            f"❓ {escape_html(q['question_text'])}\n\n"
+            f"<i>Haqiqatan ham ushbu savolni o'chirmoqchimisiz?</i>",
+            reply_markup=builder.as_markup(),
+            parse_mode="HTML"
+        )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("adm_eq_field:"))
+async def start_edit_question_field(call: CallbackQuery, state: FSMContext):
+    """Savol maydonini tahrirlashni boshlash."""
+    if not is_admin(call.from_user.id):
+        return
+    parts = call.data.split(":")
+    q_id = int(parts[1])
+    field = parts[2]
+    await state.update_data(edit_q_id=q_id)
+
+    prompts = {
+        "text": (AdminEditQuestionStates.waiting_for_new_text, "❓ Yangi <b>savol matnini</b> kiriting:"),
+        "topic": (AdminEditQuestionStates.waiting_for_new_topic, "📌 Yangi <b>mavzu nomini</b> kiriting:"),
+        "a": (AdminEditQuestionStates.waiting_for_new_option_a, "🅰️ Yangi <b>A</b> variantini kiriting:"),
+        "b": (AdminEditQuestionStates.waiting_for_new_option_b, "🅱️ Yangi <b>B</b> variantini kiriting:"),
+        "c": (AdminEditQuestionStates.waiting_for_new_option_c, "🅲 Yangi <b>C</b> variantini kiriting:"),
+        "d": (AdminEditQuestionStates.waiting_for_new_option_d, "🅳 Yangi <b>D</b> variantini kiriting:"),
+        "explanation": (AdminEditQuestionStates.waiting_for_new_explanation, "📖 Yangi <b>yechim / tushuntirishni</b> kiriting:"),
+    }
+
+    if field in prompts:
+        st, msg = prompts[field]
+        await state.set_state(st)
+        await call.message.edit_text(msg, reply_markup=get_admin_cancel_keyboard(), parse_mode="HTML")
+    elif field == "category":
+        await state.set_state(AdminEditQuestionStates.waiting_for_new_category)
+        await call.message.edit_text(
+            "📂 Yangi <b>bo'limni</b> tanlang:",
+            reply_markup=get_admin_question_categories_keyboard(action_prefix="adm_eq_set_cat"),
+            parse_mode="HTML"
+        )
+    elif field == "correct":
+        await state.set_state(AdminEditQuestionStates.waiting_for_new_correct)
+        builder = InlineKeyboardBuilder()
+        for opt in ["A", "B", "C", "D"]:
+            builder.button(text=opt, callback_data=f"adm_eq_set_corr:{opt}")
+        builder.adjust(2)
+        builder.row(InlineKeyboardButton(text="❌ Bekor qilish", callback_data="admin:cancel"))
+        await call.message.edit_text(
+            "🎯 Yangi <b>to'g'ri javob</b> variantini tanlang:",
+            reply_markup=builder.as_markup(),
+            parse_mode="HTML"
+        )
+    await call.answer()
+
+
+@router.callback_query(AdminEditQuestionStates.waiting_for_new_category, F.data.startswith("adm_eq_set_cat:"))
+async def save_edited_q_category(call: CallbackQuery, state: FSMContext):
+    cat = call.data.split(":")[1]
+    q_id = (await state.get_data()).get("edit_q_id")
+    await update_question(q_id, category=cat)
+    await state.clear()
+    await call.message.edit_text(
+        f"✅ Savol bo'limi yangilandi!",
+        reply_markup=get_admin_main_keyboard(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.callback_query(AdminEditQuestionStates.waiting_for_new_correct, F.data.startswith("adm_eq_set_corr:"))
+async def save_edited_q_correct(call: CallbackQuery, state: FSMContext):
+    corr = call.data.split(":")[1].upper()
+    q_id = (await state.get_data()).get("edit_q_id")
+    await update_question(q_id, correct_option=corr)
+    await state.clear()
+    await call.message.edit_text(
+        f"✅ To'g'ri javob <b>{corr}</b> ga yangilandi!",
+        reply_markup=get_admin_main_keyboard(),
+        parse_mode="HTML"
+    )
+    await call.answer()
+
+
+@router.message(AdminEditQuestionStates.waiting_for_new_text)
+async def save_edited_q_text(message: Message, state: FSMContext):
+    q_id = (await state.get_data()).get("edit_q_id")
+    await update_question(q_id, question_text=message.text.strip())
+    await state.clear()
+    await message.answer("✅ Savol matni yangilandi!", reply_markup=get_admin_main_keyboard())
+
+
+@router.message(AdminEditQuestionStates.waiting_for_new_topic)
+async def save_edited_q_topic(message: Message, state: FSMContext):
+    q_id = (await state.get_data()).get("edit_q_id")
+    await update_question(q_id, topic=message.text.strip())
+    await state.clear()
+    await message.answer("✅ Savol mavzusi yangilandi!", reply_markup=get_admin_main_keyboard())
+
+
+@router.message(AdminEditQuestionStates.waiting_for_new_option_a)
+async def save_edited_q_a(message: Message, state: FSMContext):
+    q_id = (await state.get_data()).get("edit_q_id")
+    await update_question(q_id, option_a=message.text.strip())
+    await state.clear()
+    await message.answer("✅ A varianti yangilandi!", reply_markup=get_admin_main_keyboard())
+
+
+@router.message(AdminEditQuestionStates.waiting_for_new_option_b)
+async def save_edited_q_b(message: Message, state: FSMContext):
+    q_id = (await state.get_data()).get("edit_q_id")
+    await update_question(q_id, option_b=message.text.strip())
+    await state.clear()
+    await message.answer("✅ B varianti yangilandi!", reply_markup=get_admin_main_keyboard())
+
+
+@router.message(AdminEditQuestionStates.waiting_for_new_option_c)
+async def save_edited_q_c(message: Message, state: FSMContext):
+    q_id = (await state.get_data()).get("edit_q_id")
+    await update_question(q_id, option_c=message.text.strip())
+    await state.clear()
+    await message.answer("✅ C varianti yangilandi!", reply_markup=get_admin_main_keyboard())
+
+
+@router.message(AdminEditQuestionStates.waiting_for_new_option_d)
+async def save_edited_q_d(message: Message, state: FSMContext):
+    q_id = (await state.get_data()).get("edit_q_id")
+    await update_question(q_id, option_d=message.text.strip())
+    await state.clear()
+    await message.answer("✅ D varianti yangilandi!", reply_markup=get_admin_main_keyboard())
+
+
+@router.message(AdminEditQuestionStates.waiting_for_new_explanation)
+async def save_edited_q_expl(message: Message, state: FSMContext):
+    q_id = (await state.get_data()).get("edit_q_id")
+    await update_question(q_id, explanation=message.text.strip())
+    await state.clear()
+    await message.answer("✅ Savol yechimi / tushuntirishi yangilandi!", reply_markup=get_admin_main_keyboard())
+
 
 @router.callback_query(F.data == "admin:del_question")
 async def choose_subject_to_delete_q(call: CallbackQuery):
@@ -768,9 +1053,9 @@ async def choose_subject_to_delete_q(call: CallbackQuery):
 
 @router.callback_query(F.data.startswith("adm_del_sub:"))
 async def list_questions_for_deletion(call: CallbackQuery):
-    """Fanning oxirgi savollarini ro'yxat qilish."""
+    """Fanning savollarini sahifalab ro'yxat qilish."""
     subject_id = int(call.data.split(":")[1])
-    questions = await get_questions_by_subject(subject_id=subject_id, limit=8)
+    questions = await get_questions_paginated(subject_id=subject_id, limit=8, offset=0)
 
     if not questions:
         builder = InlineKeyboardBuilder()
@@ -779,17 +1064,9 @@ async def list_questions_for_deletion(call: CallbackQuery):
         await call.answer()
         return
 
-    builder = InlineKeyboardBuilder()
-    for q in questions:
-        preview = q["question_text"][:35] + ("..." if len(q["question_text"]) > 35 else "")
-        builder.button(text=f"❌ {preview}", callback_data=f"adm_do_del_q:{q['id']}:{subject_id}")
-
-    builder.adjust(1)
-    builder.row(InlineKeyboardButton(text="🔙 Admin panelga", callback_data="admin:menu"))
-
     await call.message.edit_text(
-        "<b>O'chirmoqchi bo'lgan savolingiz ustiga bosing:</b>",
-        reply_markup=builder.as_markup(),
+        "<b>🗑 O'chirmoqchi bo'lgan savolingiz ustiga bosing:</b>",
+        reply_markup=get_admin_questions_list_keyboard(questions, offset=0, action_type="delete", subject_id=subject_id),
         parse_mode="HTML"
     )
     await call.answer()
@@ -805,18 +1082,10 @@ async def execute_delete_question(call: CallbackQuery):
     await delete_question(q_id)
     await call.answer("Savol muvaffaqiyatli o'chirildi!", show_alert=True)
 
-    # Ro'yxatni yangilash
-    questions = await get_questions_by_subject(subject_id=subject_id, limit=8)
-    builder = InlineKeyboardBuilder()
-    for q in questions:
-        preview = q["question_text"][:35] + ("..." if len(q["question_text"]) > 35 else "")
-        builder.button(text=f"❌ {preview}", callback_data=f"adm_do_del_q:{q['id']}:{subject_id}")
-    builder.adjust(1)
-    builder.row(InlineKeyboardButton(text="🔙 Admin panelga", callback_data="admin:menu"))
-
+    questions = await get_questions_paginated(subject_id=subject_id, limit=8, offset=0)
     await call.message.edit_text(
-        "<b>Savol o'chirildi! Yana o'chirish uchun tanlang:</b>",
-        reply_markup=builder.as_markup(),
+        "<b>✅ Savol o'chirildi! Yana o'chirish uchun tanlang:</b>",
+        reply_markup=get_admin_questions_list_keyboard(questions, offset=0, action_type="delete", subject_id=subject_id),
         parse_mode="HTML"
     )
 

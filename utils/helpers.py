@@ -23,6 +23,8 @@ def format_user_profile(user: Dict[str, Any], rank_info: Dict[str, Any]) -> str:
     """Foydalanuvchi profilini chiroyli tarzda shakllantiradi."""
     full_name = escape_html(user.get("full_name", "Noma'lum"))
     grade = escape_html(user.get("grade", "Ko'rsatilmagan"))
+    region = escape_html(user.get("region") or "Ko'rsatilmagan")
+    streak = user.get("streak_days", 0) or 0
     tests_count = user.get("tests_count", 0)
     total_score = user.get("total_score", 0)
     rank = rank_info.get("rank", 0)
@@ -31,13 +33,17 @@ def format_user_profile(user: Dict[str, Any], rank_info: Dict[str, Any]) -> str:
     rank_display = f"{rank}-o'rin (jami {total_users} o'quvchi ichida)" if rank > 0 else "Aniqlanmagan"
 
     text = (
-        "<b>👤 SHAXSIY PROFILINGIZ</b>\n\n"
+        "<b>👤 SHAXSIY PROFILINGIZ — MILLIY SERTIFIKAT AI</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
         f"🏷 <b>Ism-familiya:</b> {full_name}\n"
+        f"🌍 <b>Hudud (Viloyat):</b> {region}\n"
         f"🎓 <b>Sinfingiz:</b> {grade}\n"
+        f"🔥 <b>Kunlik mashq seriyasi:</b> {streak} kun\n"
         f"📝 <b>Ishlangan testlar:</b> {tests_count} ta\n"
-        f"⭐️ <b>To'plagan ballaringiz:</b> {total_score} ball\n"
-        f"🏆 <b>Reytingdagi o'rningiz:</b> {rank_display}\n\n"
-        "<i>Ma'lumotlaringizni tahrirlash uchun quyidagi tugmalardan foydalanishingiz mumkin:</i>"
+        f"⭐️ <b>Umumiy ballingiz:</b> {total_score} ball\n"
+        f"🏆 <b>Reytingdagi o'rningiz:</b> {rank_display}\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "<i>Ma'lumotlaringizni yangilash uchun quyidagi tugmalardan foydalaning:</i>"
     )
     return text
 
